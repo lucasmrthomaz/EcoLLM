@@ -362,6 +362,25 @@ pub(crate) fn handle_pre_invocation_payload(
     let budget = cfg.context_budget_tokens.max(1);
     let ctx_pct = (context_tokens as f64 / budget as f64) * 100.0;
 
+    // Quota fuel indicator (local estimate, 0 model tokens)
+    let daily_quota = cfg.daily_quota_tokens.max(1);
+    let used_pct = (stats.today_compressed_tokens as f64 / daily_quota as f64) * 100.0;
+    let remaining_pct = (100.0 - used_pct).max(0.0);
+    let fuel_emoji = if remaining_pct > 45.0 {
+        "🟢"
+    } else if remaining_pct >= 20.0 {
+        "🟡"
+    } else {
+        "🔴"
+    };
+    let fuel_msg = format!(
+        "EcoLLM Quota {} {:.0}% restante (~{}k/{}k usados hoje)",
+        fuel_emoji,
+        remaining_pct,
+        stats.today_compressed_tokens / 1000,
+        daily_quota / 1000
+    );
+
     let state_path = resolve_state_path(&input.artifact_directory_path, data_dir);
     let mut all_states = load_all_states(&state_path);
 
@@ -378,6 +397,7 @@ pub(crate) fn handle_pre_invocation_payload(
 
     let mut user_parts: Vec<String> = Vec::new();
     let mut model_msgs: Vec<String> = Vec::new();
+    user_parts.push(fuel_msg);
 
     if cfg.opencode.enabled && opencode::has_opencode_binary(cfg) {
         if !state.opencode_announced {

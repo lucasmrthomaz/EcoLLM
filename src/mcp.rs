@@ -1,8 +1,11 @@
-use crate::config::{load_config, resolve_data_dir, save_config};
+use crate::config::{load_config, resolve_data_dir, save_config, Profile};
+use crate::metrics;
 use crate::opencode::{self, DelegateOptions};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
+
+const GAUGE_HTML: &str = include_str!("../ui/dist/gauge.html");
 
 pub fn run_mcp_server() -> i32 {
     let stdin = io::stdin();
@@ -58,7 +61,8 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
         "initialize" => Ok(json!({
             "protocolVersion": "2024-11-05",
             "capabilities": {
-                "tools": {}
+                "tools": {},
+                "resources": {}
             },
             "serverInfo": {
                 "name": "ecollm-opencode",
@@ -66,6 +70,30 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
             }
         })),
         "ping" => Ok(json!({})),
+        "resources/list" => Ok(json!({
+            "resources": [{
+                "uri": "ui://ecollm/gauge.html",
+                "name": "EcoLLM Gauge",
+                "description": "Interactive Antigravity quota vs. token savings speedometer gauge",
+                "mimeType": "text/html;profile=mcp-app",
+                "_meta": { "ui": { "prefersBorder": false } }
+            }]
+        })),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            if uri == "ui://ecollm/gauge.html" {
+                Ok(json!({
+                    "contents": [{
+                        "uri": "ui://ecollm/gauge.html",
+                        "mimeType": "text/html;profile=mcp-app",
+                        "text": GAUGE_HTML,
+                        "_meta": { "ui": { "prefersBorder": false } }
+                    }]
+                }))
+            } else {
+                Err((-32602, format!("Unknown resource URI: {uri}")))
+            }
+        }
         "tools/list" => Ok(json!({
             "tools": [
                 {
@@ -118,6 +146,33 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
                             "direct_edit_limit": { "type": "integer" }
                         }
                     }
+                },
+                {
+                    "name": "ecollm_gauge",
+                    "description": "Show the EcoLLM Quota Gauge (Antigravity quota vs. token savings speedometer). Returns a real-time snapshot.",
+                    "inputSchema": { "type": "object", "properties": {} },
+                    "_meta": {
+                        "ui": { "resourceUri": "ui://ecollm/gauge.html" },
+                        "com.google.antigravity/ui": {
+                            "entrypoints": [
+                                { "type": "aux_pane", "title": "EcoLLM Gauge" },
+                                { "type": "global", "title": "EcoLLM Gauge" }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "name": "ecollm_gauge_data",
+                    "description": "Data/control plane for the EcoLLM Gauge UI. Returns a fresh snapshot and optionally applies settings.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "set_profile": { "type": "string", "enum": ["balanced", "aggressive", "passthrough"] },
+                            "set_opencode_enabled": { "type": "boolean" },
+                            "set_daily_quota_tokens": { "type": "integer" }
+                        }
+                    },
+                    "_meta": { "ui": { "visibility": ["app"] } }
                 }
             ]
         })),
@@ -137,6 +192,32 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
             "error": { "code": code, "message": msg }
         }),
     })
+}
+
+fn build_gauge_snapshot_value(cfg: &crate::config::Config) -> (Value, String) {
+    let data_dir = resolve_data_dir();
+    let entries = metrics::read_metrics(&data_dir);
+    let summary = metrics::compute_stats(&entries, None);
+    let oc = opencode::detect_opencode(cfg);
+    let (installed, version) = match oc {
+        Some(det) => (true, det.version),
+        None => (false, None),
+    };
+    let snapshot = metrics::build_gauge_snapshot(cfg, &summary, installed, version);
+    let concise = format!(
+        "EcoLLM Gauge: {}% restante ({}). Hoje: usados {} / quota {}, economizados {} (terminal {} + OpenCode {}), autonomia {:.2}x. Perfil: {}.",
+        (snapshot.remaining_percent * 10.0).round() / 10.0,
+        snapshot.zone,
+        snapshot.today_antigravity_used_tokens,
+        snapshot.daily_quota_tokens,
+        snapshot.today_saved_tokens,
+        snapshot.today_terminal_saved_tokens,
+        snapshot.today_opencode_saved_tokens,
+        snapshot.autonomy_multiplier,
+        snapshot.profile
+    );
+    let val = serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}));
+    (val, concise)
 }
 
 fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
@@ -253,6 +334,56 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
                 "content": [{ "type": "text", "text": format!("Updated OpenCode config:\n{text}") }]
             }))
         }
+        "ecollm_gauge" => {
+            let data_dir = resolve_data_dir();
+            let cfg = load_config(&data_dir);
+            let (snapshot, concise) = build_gauge_snapshot_value(&cfg);
+            Ok(json!({
+                "content": [{ "type": "text", "text": concise }],
+                "structuredContent": snapshot
+            }))
+        }
+        "ecollm_gauge_data" => {
+            let data_dir = resolve_data_dir();
+            let mut cfg = load_config(&data_dir);
+            let mut modified = false;
+
+            if let Some(v) = args.get("set_profile").and_then(|v| v.as_str()) {
+                let profile = match v {
+                    "balanced" => Some(Profile::Balanced),
+                    "aggressive" => Some(Profile::Aggressive),
+                    "passthrough" => Some(Profile::Passthrough),
+                    _ => None,
+                };
+                if let Some(p) = profile {
+                    cfg.profile = p;
+                    modified = true;
+                }
+            }
+            if let Some(v) = args.get("set_opencode_enabled").and_then(|v| v.as_bool()) {
+                cfg.opencode.enabled = v;
+                modified = true;
+            }
+            if let Some(v) = args.get("set_daily_quota_tokens").and_then(|v| v.as_u64()) {
+                cfg.daily_quota_tokens = (v as usize).max(1);
+                modified = true;
+            }
+
+            if modified {
+                if let Err(e) = save_config(&data_dir, &cfg) {
+                    return Ok(json!({
+                        "content": [{ "type": "text", "text": format!("Failed to save config: {e}") }],
+                        "isError": true
+                    }));
+                }
+            }
+
+            let (snapshot, _concise) = build_gauge_snapshot_value(&cfg);
+            Ok(json!({
+                "content": [{ "type": "text", "text": "ok" }],
+                "structuredContent": snapshot
+            }))
+        }
         _ => Err((-32602, format!("Unknown tool: {name}"))),
     }
 }
@@ -266,6 +397,8 @@ mod tests {
         let init_resp = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
             .expect("initialize returns response");
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "ecollm-opencode");
+        assert!(init_resp["result"]["capabilities"]["tools"].is_object());
+        assert!(init_resp["result"]["capabilities"]["resources"].is_object());
 
         let notif = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
         assert!(notif.is_none());
@@ -273,12 +406,83 @@ mod tests {
         let list_resp = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .expect("tools/list returns response");
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 5);
+
+        let gauge = tools.iter().find(|t| t["name"] == "ecollm_gauge").expect("gauge tool");
+        assert_eq!(gauge["_meta"]["ui"]["resourceUri"], "ui://ecollm/gauge.html");
+        let eps = gauge["_meta"]["com.google.antigravity/ui"]["entrypoints"].as_array().unwrap();
+        assert!(eps.iter().any(|e| e["type"] == "aux_pane" && e["title"] == "EcoLLM Gauge"));
+        assert!(eps.iter().any(|e| e["type"] == "global" && e["title"] == "EcoLLM Gauge"));
+
+        let gauge_data = tools.iter().find(|t| t["name"] == "ecollm_gauge_data").expect("gauge data tool");
+        assert_eq!(gauge_data["_meta"]["ui"]["visibility"][0], "app");
 
         let status_resp = handle_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"opencode_status","arguments":{}}}"#,
         )
         .expect("tools/call returns response");
         assert!(status_resp["result"]["content"][0]["text"].is_string());
+    }
+
+    #[test]
+    fn mcp_resources_and_gauge_calls() {
+        let tmp = std::env::temp_dir().join(format!("ecollm_mcp_gauge_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("ECOLLM_DATA_DIR", &tmp);
+        std::fs::write(
+            tmp.join("config.json"),
+            r#"{"daily_quota_tokens":123456,"opencode":{"enabled":false,"binary_path":"Z:/definitely/missing/opencode"}}"#,
+        )
+        .unwrap();
+
+        let list = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":10,"method":"resources/list","params":{}}"#)
+            .expect("resources/list");
+        let resources = list["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0]["uri"], "ui://ecollm/gauge.html");
+        assert_eq!(resources[0]["mimeType"], "text/html;profile=mcp-app");
+
+        let read = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"ui://ecollm/gauge.html"}}"#,
+        )
+        .expect("resources/read");
+        let text = read["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(text.contains("EcoLLM Quota Gauge"));
+        assert!(text.contains("<html"));
+
+        let bad = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":"ui://nope"}}"#,
+        )
+        .expect("bad resource returns error response");
+        assert_eq!(bad["error"]["code"], -32602);
+
+        let gauge = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"ecollm_gauge","arguments":{}}}"#,
+        )
+        .expect("ecollm_gauge");
+        let snap = &gauge["result"]["structuredContent"];
+        assert_eq!(snap["daily_quota_tokens"], 123456);
+        assert!(snap["zone"].as_str().is_some());
+        assert!(gauge["result"]["content"][0]["text"].as_str().unwrap().contains("EcoLLM Gauge"));
+
+        let upd = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"ecollm_gauge_data","arguments":{"set_profile":"aggressive","set_opencode_enabled":true,"set_daily_quota_tokens":654321}}}"#,
+        )
+        .expect("ecollm_gauge_data");
+        assert_eq!(upd["result"]["content"][0]["text"], "ok");
+        let snap2 = &upd["result"]["structuredContent"];
+        assert_eq!(snap2["daily_quota_tokens"], 654321);
+        assert_eq!(snap2["profile"], "aggressive");
+        assert_eq!(snap2["opencode_enabled"], true);
+
+        // confirm persisted
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(tmp.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved["daily_quota_tokens"], 654321);
+        assert_eq!(saved["profile"], "aggressive");
+        assert_eq!(saved["opencode"]["enabled"], true);
+
+        std::env::remove_var("ECOLLM_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

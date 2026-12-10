@@ -69,6 +69,7 @@ pub struct Config {
     pub profile: Profile,
     pub context_budget_tokens: usize,
     pub savings_notice_step_tokens: usize,
+    pub daily_quota_tokens: usize,
     pub max_cache_files: usize,
     pub max_cache_bytes: u64,
     pub bypass_commands: Vec<String>,
@@ -81,6 +82,7 @@ impl Default for Config {
             profile: Profile::Balanced,
             context_budget_tokens: 128_000,
             savings_notice_step_tokens: 2_000,
+            daily_quota_tokens: 500_000,
             max_cache_files: 100,
             max_cache_bytes: 20_971_520,
             bypass_commands: Vec::new(),
@@ -164,6 +166,7 @@ mod tests {
         assert_eq!(cfg.profile, Profile::Balanced);
         assert_eq!(cfg.context_budget_tokens, 128_000);
         assert_eq!(cfg.savings_notice_step_tokens, 2_000);
+        assert_eq!(cfg.daily_quota_tokens, 500_000);
         assert_eq!(cfg.max_cache_files, 100);
         assert_eq!(cfg.max_cache_bytes, 20_971_520);
     }

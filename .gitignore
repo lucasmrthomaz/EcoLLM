@@ -6,6 +6,9 @@
 .ecollm/
 *.log
 
+# UI build deps (dist is tracked)
+ui/node_modules/
+
 # OS / Editor
 .DS_Store
 Thumbs.db

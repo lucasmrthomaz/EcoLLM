@@ -1,3 +1,4 @@
+use crate::config::Config;
 use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -39,6 +40,11 @@ pub struct StatsSummary {
     pub saved_percent: f64,
     pub today_commands: usize,
     pub today_saved_tokens: usize,
+    pub today_raw_tokens: usize,
+    pub today_compressed_tokens: usize,
+    pub today_opencode_saved_tokens: usize,
+    pub today_terminal_saved_tokens: usize,
+    pub today_opencode_runs: usize,
     pub by_category: BTreeMap<String, CategoryStats>,
 }
 
@@ -100,6 +106,14 @@ pub fn compute_stats(entries: &[MetricEntry], conversation_filter: Option<&str>)
         if e.timestamp.starts_with(&today_prefix) || e.timestamp.starts_with(&utc_today_prefix) {
             summary.today_commands += 1;
             summary.today_saved_tokens += e.saved_tokens;
+            summary.today_raw_tokens += e.raw_tokens;
+            summary.today_compressed_tokens += e.compressed_tokens;
+            if e.category == "opencode" {
+                summary.today_opencode_saved_tokens += e.saved_tokens;
+                summary.today_opencode_runs += 1;
+            } else {
+                summary.today_terminal_saved_tokens += e.saved_tokens;
+            }
         }
 
         let cat = summary.by_category.entry(e.category.clone()).or_default();
@@ -114,6 +128,79 @@ pub fn compute_stats(entries: &[MetricEntry], conversation_filter: Option<&str>)
             (summary.total_saved_tokens as f64 / summary.total_raw_tokens as f64) * 100.0;
     }
     summary
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GaugeSnapshot {
+    pub daily_quota_tokens: usize,
+    pub today_antigravity_used_tokens: usize,
+    pub today_without_ecollm_tokens: usize,
+    pub today_saved_tokens: usize,
+    pub today_terminal_saved_tokens: usize,
+    pub today_opencode_saved_tokens: usize,
+    pub today_opencode_runs: usize,
+    pub all_time_saved_tokens: usize,
+    pub all_time_raw_tokens: usize,
+    pub all_time_saved_percent: f64,
+    pub used_percent: f64,
+    pub without_ecollm_percent: f64,
+    pub remaining_percent: f64,
+    pub zone: String,
+    pub autonomy_multiplier: f64,
+    pub profile: String,
+    pub opencode_enabled: bool,
+    pub opencode_installed: bool,
+    pub opencode_version: Option<String>,
+}
+
+pub fn build_gauge_snapshot(
+    cfg: &Config,
+    summary: &StatsSummary,
+    oc_installed: bool,
+    oc_version: Option<String>,
+) -> GaugeSnapshot {
+    let daily_quota = cfg.daily_quota_tokens.max(1);
+    let used_percent =
+        ((summary.today_compressed_tokens as f64 / daily_quota as f64) * 100.0).min(100.0);
+    let without_ecollm_percent =
+        ((summary.today_raw_tokens as f64 / daily_quota as f64) * 100.0).min(100.0);
+    let remaining_percent = (100.0 - used_percent).max(0.0);
+    let zone = if remaining_percent > 45.0 {
+        "green".to_string()
+    } else if remaining_percent >= 20.0 {
+        "amber".to_string()
+    } else {
+        "red".to_string()
+    };
+    let autonomy_multiplier = if summary.today_compressed_tokens > 0 {
+        summary.today_raw_tokens as f64 / summary.today_compressed_tokens as f64
+    } else if summary.today_raw_tokens > 0 {
+        summary.today_raw_tokens as f64
+    } else {
+        1.0
+    };
+
+    GaugeSnapshot {
+        daily_quota_tokens: cfg.daily_quota_tokens,
+        today_antigravity_used_tokens: summary.today_compressed_tokens,
+        today_without_ecollm_tokens: summary.today_raw_tokens,
+        today_saved_tokens: summary.today_saved_tokens,
+        today_terminal_saved_tokens: summary.today_terminal_saved_tokens,
+        today_opencode_saved_tokens: summary.today_opencode_saved_tokens,
+        today_opencode_runs: summary.today_opencode_runs,
+        all_time_saved_tokens: summary.total_saved_tokens,
+        all_time_raw_tokens: summary.total_raw_tokens,
+        all_time_saved_percent: summary.saved_percent,
+        used_percent,
+        without_ecollm_percent,
+        remaining_percent,
+        zone,
+        autonomy_multiplier,
+        profile: cfg.profile.to_string(),
+        opencode_enabled: cfg.opencode.enabled,
+        opencode_installed: oc_installed,
+        opencode_version: oc_version,
+    }
 }
 
 pub fn format_stats_human(summary: &StatsSummary) -> String {
@@ -153,6 +240,7 @@ pub fn format_stats_human(summary: &StatsSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Config, Profile};
     use std::env;
 
     #[test]
@@ -204,5 +292,76 @@ mod tests {
         assert_eq!(c1.total_commands, 1);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_gauge_snapshot_zones_and_today_fields() {
+        let today = now_iso();
+        let entries = vec![
+            MetricEntry {
+                timestamp: today.clone(),
+                conversation_id: Some("c1".to_string()),
+                category: "git".to_string(),
+                command_preview: "git status".to_string(),
+                raw_bytes: 1000,
+                compressed_bytes: 200,
+                raw_tokens: 1000,
+                compressed_tokens: 200,
+                saved_tokens: 800,
+                exit_code: 0,
+                duration_ms: 5,
+                cache_id: None,
+            },
+            MetricEntry {
+                timestamp: today,
+                conversation_id: Some("c1".to_string()),
+                category: "opencode".to_string(),
+                command_preview: "delegate".to_string(),
+                raw_bytes: 1000,
+                compressed_bytes: 100,
+                raw_tokens: 500,
+                compressed_tokens: 100,
+                saved_tokens: 400,
+                exit_code: 0,
+                duration_ms: 10,
+                cache_id: None,
+            },
+        ];
+        let summary = compute_stats(&entries, None);
+        assert_eq!(summary.today_raw_tokens, 1500);
+        assert_eq!(summary.today_compressed_tokens, 300);
+        assert_eq!(summary.today_saved_tokens, 1200);
+        assert_eq!(summary.today_terminal_saved_tokens, 800);
+        assert_eq!(summary.today_opencode_saved_tokens, 400);
+        assert_eq!(summary.today_opencode_runs, 1);
+
+        let cfg = Config {
+            profile: Profile::Balanced,
+            daily_quota_tokens: 1000,
+            ..Default::default()
+        };
+
+        let green = build_gauge_snapshot(&cfg, &summary, true, Some("2.5.1".to_string()));
+        assert_eq!(green.zone, "green"); // remaining 70%
+        assert_eq!(green.today_antigravity_used_tokens, 300);
+        assert_eq!(green.today_without_ecollm_tokens, 1500);
+        assert!(green.autonomy_multiplier > 4.9 && green.autonomy_multiplier < 5.1);
+        assert_eq!(green.profile, "balanced");
+        assert!(green.opencode_installed);
+        assert_eq!(green.opencode_version.as_deref(), Some("2.5.1"));
+
+        // amber: used 70% => remaining 30%
+        let mut amber_summary = summary.clone();
+        amber_summary.today_compressed_tokens = 700;
+        amber_summary.today_raw_tokens = 1000;
+        let amber = build_gauge_snapshot(&cfg, &amber_summary, false, None);
+        assert_eq!(amber.zone, "amber");
+
+        // red: used 90% => remaining 10%
+        let mut red_summary = summary.clone();
+        red_summary.today_compressed_tokens = 900;
+        red_summary.today_raw_tokens = 1000;
+        let red = build_gauge_snapshot(&cfg, &red_summary, false, None);
+        assert_eq!(red.zone, "red");
     }
 }
