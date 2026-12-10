@@ -60,13 +60,46 @@ pub fn generate_hooks_json(windows: bool) -> String {
       {{
         "type": "command",
         "command": "{pre_inv_cmd}",
-            "timeout": 5
+        "timeout": 5
       }}
     ]
   }}
 }}
 "#
     )
+}
+
+pub fn generate_mcp_config_json(windows: bool) -> String {
+    if windows {
+        r#"{
+  "mcpServers": {
+    "ecollm-opencode": {
+      "command": "cmd",
+      "args": [
+        "/c",
+        "%USERPROFILE%\\.gemini\\config\\plugins\\ecollm\\bin\\ecollm.exe",
+        "mcp"
+      ]
+    }
+  }
+}
+"#
+        .to_string()
+    } else {
+        r#"{
+  "mcpServers": {
+    "ecollm-opencode": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "exec \"$HOME/.gemini/config/plugins/ecollm/bin/ecollm\" mcp"
+      ]
+    }
+  }
+}
+"#
+        .to_string()
+    }
 }
 
 pub fn install_bundle_to(
@@ -95,6 +128,10 @@ pub fn install_bundle_to(
     fs::write(
         plugin_dir.join("hooks.json"),
         generate_hooks_json(cfg!(windows)),
+    )?;
+    fs::write(
+        plugin_dir.join("mcp_config.json"),
+        generate_mcp_config_json(cfg!(windows)),
     )?;
 
     let exe_name = if cfg!(windows) { "ecollm.exe" } else { "ecollm" };
@@ -274,6 +311,11 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&hooks_raw).expect("hooks.json must be valid JSON");
         assert!(parsed.get("ecollm-compressor").is_some());
+
+        let mcp_raw = fs::read_to_string(plugin_dir.join("mcp_config.json")).unwrap();
+        let mcp_parsed: serde_json::Value =
+            serde_json::from_str(&mcp_raw).expect("mcp_config.json must be valid JSON");
+        assert!(mcp_parsed["mcpServers"].get("ecollm-opencode").is_some());
 
         let _ = fs::remove_dir_all(&base);
     }

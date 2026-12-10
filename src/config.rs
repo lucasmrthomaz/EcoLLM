@@ -27,6 +27,34 @@ impl fmt::Display for Profile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct OpenCodeConfig {
+    pub enabled: bool,
+    pub binary_path: Option<String>,
+    pub server_url: String,
+    pub model: Option<String>,
+    pub agent: Option<String>,
+    pub auto_approve: bool,
+    pub continue_session: bool,
+    pub max_summary_chars: usize,
+}
+
+impl Default for OpenCodeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            binary_path: None,
+            server_url: "http://127.0.0.1:4096".to_string(),
+            model: None,
+            agent: None,
+            auto_approve: true,
+            continue_session: true,
+            max_summary_chars: 3_500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub profile: Profile,
     pub context_budget_tokens: usize,
@@ -34,6 +62,7 @@ pub struct Config {
     pub max_cache_files: usize,
     pub max_cache_bytes: u64,
     pub bypass_commands: Vec<String>,
+    pub opencode: OpenCodeConfig,
 }
 
 impl Default for Config {
@@ -45,6 +74,7 @@ impl Default for Config {
             max_cache_files: 100,
             max_cache_bytes: 20_971_520,
             bypass_commands: Vec::new(),
+            opencode: OpenCodeConfig::default(),
         }
     }
 }

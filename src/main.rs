@@ -5,7 +5,9 @@ mod exec;
 mod filters;
 mod hooks;
 mod init;
+mod mcp;
 mod metrics;
+mod opencode;
 mod tokens;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -76,6 +78,64 @@ enum Commands {
         /// Remove the installed EcoLLM plugin bundle
         #[arg(long)]
         uninstall: bool,
+    },
+    /// Run the EcoLLM OpenCode stdio MCP server
+    Mcp,
+    /// Delegate a task to the local OpenCode agent and return a compact summary
+    Delegate {
+        /// Task prompt for OpenCode
+        task: String,
+        /// Target workspace directory
+        #[arg(long)]
+        dir: Option<String>,
+        /// Optional provider/model override
+        #[arg(long)]
+        model: Option<String>,
+        /// Explicit OpenCode session ID to continue
+        #[arg(long)]
+        session: Option<String>,
+        /// Start a fresh OpenCode session instead of continuing
+        #[arg(long)]
+        new_session: bool,
+        /// Output structured JSON result
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage the OpenCode overlay integration
+    Opencode {
+        #[command(subcommand)]
+        action: OpenCodeAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum OpenCodeAction {
+    /// Show OpenCode detection, HTTP server reachability, and overlay config
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable the OpenCode overlay
+    On,
+    /// Disable the OpenCode overlay
+    Off,
+    /// Configure OpenCode overlay settings
+    Config {
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        binary: Option<String>,
+        #[arg(long)]
+        auto_approve: Option<bool>,
+        #[arg(long)]
+        continue_session: Option<bool>,
+    },
+    /// Start a local headless OpenCode HTTP server (opencode serve)
+    Serve {
+        #[arg(long, default_value_t = 4096)]
+        port: u16,
     },
 }
 
@@ -179,6 +239,159 @@ fn main() {
             no_path,
             uninstall,
         } => init::run_init(profile, no_path, uninstall),
+        Commands::Mcp => mcp::run_mcp_server(),
+        Commands::Delegate {
+            task,
+            dir,
+            model,
+            session,
+            new_session,
+            json,
+        } => {
+            let opts = opencode::DelegateOptions {
+                task,
+                dir,
+                model,
+                session_id: session,
+                continue_session: None,
+                new_session,
+            };
+            match opencode::delegate_task(&opts) {
+                Ok(res) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        print!("{}", opencode::format_delegate_report(&res));
+                    }
+                    res.exit_code
+                }
+                Err(e) => {
+                    eprintln!("ecollm: {e}");
+                    1
+                }
+            }
+        }
+        Commands::Opencode { action } => {
+            let data_dir = resolve_data_dir();
+            match action {
+                OpenCodeAction::Status { json } => {
+                    let cwd = std::env::current_dir().ok();
+                    let status = opencode::get_status(cwd.as_deref());
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&status)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        println!("OpenCode Overlay Status");
+                        println!("=======================");
+                        println!("Installed       : {}", status.installed);
+                        println!(
+                            "Version         : {}",
+                            status.version.as_deref().unwrap_or("n/a")
+                        );
+                        println!(
+                            "Binary          : {}",
+                            status.binary_path.as_deref().unwrap_or("not found")
+                        );
+                        println!("Overlay enabled : {}", status.enabled);
+                        println!(
+                            "HTTP server     : {} (reachable={})",
+                            status.server_url, status.server_reachable
+                        );
+                        println!(
+                            "Model           : {}",
+                            status.model.as_deref().unwrap_or("opencode default")
+                        );
+                        println!("Auto-approve    : {}", status.auto_approve);
+                        println!("Continue session: {}", status.continue_session);
+                        if let Some(ref sid) = status.workspace_session {
+                            println!("Workspace sess  : {sid}");
+                        }
+                    }
+                    0
+                }
+                OpenCodeAction::On => {
+                    let mut cfg = load_config(&data_dir);
+                    cfg.opencode.enabled = true;
+                    if let Err(e) = save_config(&data_dir, &cfg) {
+                        eprintln!("ecollm: failed to save config: {e}");
+                        return;
+                    }
+                    println!("OpenCode overlay enabled.");
+                    0
+                }
+                OpenCodeAction::Off => {
+                    let mut cfg = load_config(&data_dir);
+                    cfg.opencode.enabled = false;
+                    if let Err(e) = save_config(&data_dir, &cfg) {
+                        eprintln!("ecollm: failed to save config: {e}");
+                        return;
+                    }
+                    println!("OpenCode overlay disabled.");
+                    0
+                }
+                OpenCodeAction::Config {
+                    model,
+                    server,
+                    binary,
+                    auto_approve,
+                    continue_session,
+                } => {
+                    let mut cfg = load_config(&data_dir);
+                    if let Some(m) = model {
+                        cfg.opencode.model = if m.trim().is_empty() { None } else { Some(m) };
+                    }
+                    if let Some(s) = server {
+                        cfg.opencode.server_url = s;
+                    }
+                    if let Some(b) = binary {
+                        cfg.opencode.binary_path = if b.trim().is_empty() { None } else { Some(b) };
+                    }
+                    if let Some(a) = auto_approve {
+                        cfg.opencode.auto_approve = a;
+                    }
+                    if let Some(c) = continue_session {
+                        cfg.opencode.continue_session = c;
+                    }
+                    if let Err(e) = save_config(&data_dir, &cfg) {
+                        eprintln!("ecollm: failed to save config: {e}");
+                        return;
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&cfg.opencode)
+                            .unwrap_or_else(|_| "{}".to_string())
+                    );
+                    0
+                }
+                OpenCodeAction::Serve { port } => {
+                    let cfg = load_config(&data_dir);
+                    let Some(bin) = opencode::detect_opencode_binary(&cfg) else {
+                        eprintln!("ecollm: OpenCode binary not found.");
+                        return;
+                    };
+                    let args = vec![
+                        "serve".to_string(),
+                        "--port".to_string(),
+                        port.to_string(),
+                    ];
+                    println!("Starting OpenCode HTTP server on http://127.0.0.1:{port} ...");
+                    let status = opencode::build_opencode_command(&bin, &args).status();
+                    match status {
+                        Ok(s) => s.code().unwrap_or(0),
+                        Err(e) => {
+                            eprintln!("ecollm: failed to start opencode serve: {e}");
+                            1
+                        }
+                    }
+                }
+            }
+        }
     };
     process::exit(code);
 }

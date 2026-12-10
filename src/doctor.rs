@@ -1,6 +1,7 @@
 use crate::cache;
 use crate::config::{load_config, resolve_data_dir, Config};
 use crate::hooks;
+use crate::opencode;
 use std::env;
 use std::path::Path;
 
@@ -27,10 +28,20 @@ pub fn run_doctor() -> i32 {
         println!("Cached outputs: {} recent entries", recent.len());
     }
 
+    let oc_status = opencode::get_status(None);
+    println!(
+        "OpenCode      : installed={} (version={}), overlay_enabled={}, server_reachable={}",
+        oc_status.installed,
+        oc_status.version.as_deref().unwrap_or("n/a"),
+        oc_status.enabled,
+        oc_status.server_reachable
+    );
+
     // Check global plugin installation dynamically without hardcoded user paths
     if let Some(plugin_dir) = resolve_global_plugin_dir() {
         let manifest_ok = plugin_dir.join("plugin.json").exists();
         let hooks_ok = plugin_dir.join("hooks.json").exists();
+        let mcp_ok = plugin_dir.join("mcp_config.json").exists();
         let rules_ok = plugin_dir.join("rules").join("AGENTS.md").exists();
         let skill_ok = plugin_dir.join("skills").join("ecollm").join("SKILL.md").exists();
         let auto_capture_ok = plugin_dir
@@ -39,10 +50,11 @@ pub fn run_doctor() -> i32 {
             .join("SKILL.md")
             .exists();
         println!(
-            "Plugin bundle : {} (manifest={}, hooks={}, rules={}, skill={}, auto_capture={})",
+            "Plugin bundle : {} (manifest={}, hooks={}, mcp={}, rules={}, skill={}, auto_capture={})",
             plugin_dir.display(),
             manifest_ok,
             hooks_ok,
+            mcp_ok,
             rules_ok,
             skill_ok,
             auto_capture_ok

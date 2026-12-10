@@ -8,7 +8,8 @@ EcoLLM is a high-performance Rust CLI and Antigravity Plugin that reduces LLM to
 - **Safety First**: Preserves compiler errors, failing tests, assertion diffs, and stacktraces. Stores every compressed command's raw output in local cache (`ecollm raw <id>`).
 - **Zero-Token Inline Telemetry (`PreInvocation`)**: Surfaces token savings milestones and context budget warnings (`/compact` suggestions) via `metadata.user_markdown` without consuming model context.
 - **Lean Context Rules & Bundled Skills**: Includes `rules/AGENTS.md` (Always-ON policy), `skills/ecollm/SKILL.md`, and `skills/auto-capture/SKILL.md` (continuous Skill/Hook capture in `/learn` + `/grill-me` style).
-- **Self-Installing & Portable**: `ecollm init` embeds the entire plugin bundle (`include_str!`), initializes `config.json`, registers `PATH`, and runs `ecollm doctor` — zero hardcoded paths.
+- **OpenCode Overlay (90% Delegation)**: Detects a local OpenCode installation and exposes the `ecollm-opencode` MCP server (`opencode_status`, `opencode_run`, `opencode_configure`) + CLI (`ecollm delegate`, `ecollm opencode ...`). Uses localhost HTTP (`--attach` when `opencode serve` is running) with automatic fallback to `opencode run --format json`, returning compact summaries + `git status --short` so Antigravity stays a lightweight orchestrator.
+- **Self-Installing & Portable**: `ecollm init` embeds the entire plugin bundle (`include_str!`), initializes `config.json`, writes `mcp_config.json`, registers `PATH`, and runs `ecollm doctor` — zero hardcoded paths.
 
 ## Quick Install
 
