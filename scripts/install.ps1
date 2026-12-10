@@ -65,6 +65,19 @@ $HooksJson = @'
 '@
 Set-Content -Path (Join-Path $TargetDir "hooks.json") -Value $HooksJson -Encoding UTF8
 
+# Ensure $BinDir is in Windows User PATH idempotently
+$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$PathEntries = if ($UserPath) { $UserPath -split ";" | Where-Object { $_ -ne "" } } else { @() }
+$NormalizedBin = $BinDir.TrimEnd('\')
+$AlreadyInPath = $PathEntries | Where-Object { $_.TrimEnd('\') -ieq $NormalizedBin }
+if (-not $AlreadyInPath) {
+    $NewPath = if ($UserPath) { "$UserPath;$BinDir" } else { $BinDir }
+    [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+    Write-Host "Added $BinDir to User PATH."
+} else {
+    Write-Host "$BinDir is already in User PATH."
+}
+
 Write-Host "Running EcoLLM doctor..."
 & (Join-Path $BinDir "ecollm.exe") doctor
 if ($LASTEXITCODE -ne 0) {
