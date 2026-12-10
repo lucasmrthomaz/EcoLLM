@@ -88,9 +88,24 @@ enum Commands {
         /// Target workspace directory
         #[arg(long)]
         dir: Option<String>,
-        /// Optional provider/model override
+        /// Optional complexity tier (fast, default, deep)
+        #[arg(long)]
+        complexity: Option<String>,
+        /// Optional provider/model#variant override
         #[arg(long)]
         model: Option<String>,
+        /// Optional git worktree name (or 'auto') for isolated execution (v2+)
+        #[arg(long)]
+        worktree: Option<String>,
+        /// Run session as archived (defaults to config)
+        #[arg(long)]
+        archived: Option<bool>,
+        /// Fork the session before continuing
+        #[arg(long)]
+        fork: bool,
+        /// Attach file(s) to the prompt
+        #[arg(long = "file", short = 'f')]
+        files: Vec<String>,
         /// Explicit OpenCode session ID to continue
         #[arg(long)]
         session: Option<String>,
@@ -110,7 +125,7 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum OpenCodeAction {
-    /// Show OpenCode detection, HTTP server reachability, and overlay config
+    /// Show OpenCode detection, background service, and overlay config
     Status {
         #[arg(long)]
         json: bool,
@@ -124,6 +139,10 @@ enum OpenCodeAction {
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
+        model_fast: Option<String>,
+        #[arg(long)]
+        model_deep: Option<String>,
+        #[arg(long)]
         server: Option<String>,
         #[arg(long)]
         binary: Option<String>,
@@ -131,12 +150,27 @@ enum OpenCodeAction {
         auto_approve: Option<bool>,
         #[arg(long)]
         continue_session: Option<bool>,
+        #[arg(long)]
+        archived: Option<bool>,
+    },
+    /// Manage the native OpenCode v2 background service
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
     },
     /// Start a local headless OpenCode HTTP server (opencode serve)
     Serve {
         #[arg(long, default_value_t = 4096)]
         port: u16,
     },
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    Start,
+    Stop,
+    Restart,
+    Status,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -243,7 +277,12 @@ fn main() {
         Commands::Delegate {
             task,
             dir,
+            complexity,
             model,
+            worktree,
+            archived,
+            fork,
+            files,
             session,
             new_session,
             json,
@@ -252,9 +291,14 @@ fn main() {
                 task,
                 dir,
                 model,
+                complexity,
                 session_id: session,
                 continue_session: None,
                 new_session,
+                worktree,
+                archived,
+                fork,
+                files,
             };
             match opencode::delegate_task(&opts) {
                 Ok(res) => {
@@ -298,17 +342,29 @@ fn main() {
                             "Binary          : {}",
                             status.binary_path.as_deref().unwrap_or("not found")
                         );
-                        println!("Overlay enabled : {}", status.enabled);
                         println!(
-                            "HTTP server     : {} (reachable={})",
-                            status.server_url, status.server_reachable
+                            "API generation  : {}",
+                            status
+                                .major_version
+                                .map(|m| format!("v{m}"))
+                                .unwrap_or_else(|| "n/a".to_string())
+                        );
+                        println!("Overlay enabled : {}", status.enabled);
+                        println!("Native service  : running={}", status.service_running);
+                        println!(
+                            "Custom server   : {} (reachable={})",
+                            status.server_url.as_deref().unwrap_or("auto (native service)"),
+                            status.server_reachable
                         );
                         println!(
-                            "Model           : {}",
-                            status.model.as_deref().unwrap_or("opencode default")
+                            "Models (def/fast/deep): {} / {} / {}",
+                            status.model.as_deref().unwrap_or("default"),
+                            status.model_fast.as_deref().unwrap_or("default"),
+                            status.model_deep.as_deref().unwrap_or("default")
                         );
                         println!("Auto-approve    : {}", status.auto_approve);
                         println!("Continue session: {}", status.continue_session);
+                        println!("Archived default: {}", status.archived);
                         if let Some(ref sid) = status.workspace_session {
                             println!("Workspace sess  : {sid}");
                         }
@@ -337,17 +393,26 @@ fn main() {
                 }
                 OpenCodeAction::Config {
                     model,
+                    model_fast,
+                    model_deep,
                     server,
                     binary,
                     auto_approve,
                     continue_session,
+                    archived,
                 } => {
                     let mut cfg = load_config(&data_dir);
                     if let Some(m) = model {
                         cfg.opencode.model = if m.trim().is_empty() { None } else { Some(m) };
                     }
+                    if let Some(m) = model_fast {
+                        cfg.opencode.model_fast = if m.trim().is_empty() { None } else { Some(m) };
+                    }
+                    if let Some(m) = model_deep {
+                        cfg.opencode.model_deep = if m.trim().is_empty() { None } else { Some(m) };
+                    }
                     if let Some(s) = server {
-                        cfg.opencode.server_url = s;
+                        cfg.opencode.server_url = if s.trim().is_empty() { None } else { Some(s) };
                     }
                     if let Some(b) = binary {
                         cfg.opencode.binary_path = if b.trim().is_empty() { None } else { Some(b) };
@@ -357,6 +422,9 @@ fn main() {
                     }
                     if let Some(c) = continue_session {
                         cfg.opencode.continue_session = c;
+                    }
+                    if let Some(ar) = archived {
+                        cfg.opencode.archived = ar;
                     }
                     if let Err(e) = save_config(&data_dir, &cfg) {
                         eprintln!("ecollm: failed to save config: {e}");
@@ -369,9 +437,30 @@ fn main() {
                     );
                     0
                 }
+                OpenCodeAction::Service { cmd } => {
+                    let cfg = load_config(&data_dir);
+                    let Some(detected) = opencode::detect_opencode(&cfg) else {
+                        eprintln!("ecollm: OpenCode binary not found.");
+                        process::exit(1);
+                    };
+                    let sub = match cmd {
+                        ServiceCmd::Start => "start",
+                        ServiceCmd::Stop => "stop",
+                        ServiceCmd::Restart => "restart",
+                        ServiceCmd::Status => "status",
+                    };
+                    let args = vec!["service".to_string(), sub.to_string()];
+                    match opencode::build_opencode_command(&detected.path, &args).status() {
+                        Ok(s) => s.code().unwrap_or(0),
+                        Err(e) => {
+                            eprintln!("ecollm: failed to run opencode service {sub}: {e}");
+                            1
+                        }
+                    }
+                }
                 OpenCodeAction::Serve { port } => {
                     let cfg = load_config(&data_dir);
-                    let Some(bin) = opencode::detect_opencode_binary(&cfg) else {
+                    let Some(detected) = opencode::detect_opencode(&cfg) else {
                         eprintln!("ecollm: OpenCode binary not found.");
                         return;
                     };
@@ -381,7 +470,7 @@ fn main() {
                         port.to_string(),
                     ];
                     println!("Starting OpenCode HTTP server on http://127.0.0.1:{port} ...");
-                    let status = opencode::build_opencode_command(&bin, &args).status();
+                    let status = opencode::build_opencode_command(&detected.path, &args).status();
                     match status {
                         Ok(s) => s.code().unwrap_or(0),
                         Err(e) => {

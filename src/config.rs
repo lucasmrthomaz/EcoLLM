@@ -30,11 +30,14 @@ impl fmt::Display for Profile {
 pub struct OpenCodeConfig {
     pub enabled: bool,
     pub binary_path: Option<String>,
-    pub server_url: String,
+    pub server_url: Option<String>,
     pub model: Option<String>,
+    pub model_fast: Option<String>,
+    pub model_deep: Option<String>,
     pub agent: Option<String>,
     pub auto_approve: bool,
     pub continue_session: bool,
+    pub archived: bool,
     pub max_summary_chars: usize,
 }
 
@@ -43,11 +46,14 @@ impl Default for OpenCodeConfig {
         Self {
             enabled: true,
             binary_path: None,
-            server_url: "http://127.0.0.1:4096".to_string(),
+            server_url: None,
             model: None,
+            model_fast: None,
+            model_deep: None,
             agent: None,
             auto_approve: true,
             continue_session: true,
+            archived: true,
             max_summary_chars: 3_500,
         }
     }

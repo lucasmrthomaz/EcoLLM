@@ -80,13 +80,18 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
                 },
                 {
                     "name": "opencode_run",
-                    "description": "Delegate a coding, exploration, refactoring, test, or debugging task to the local OpenCode agent (via localhost HTTP --attach or headless run) and return a compact summary + changed files.",
+                    "description": "Delegate a coding, exploration, refactoring, test, or debugging task to the local OpenCode agent (using v2 background service or --server, with v1 fallback) and return a compact summary + changed files.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "task": { "type": "string", "description": "Clear instruction for OpenCode to execute." },
                             "dir": { "type": "string", "description": "Target workspace directory (defaults to current working directory)." },
-                            "model": { "type": "string", "description": "Optional provider/model override." },
+                            "complexity": { "type": "string", "enum": ["fast", "default", "deep"], "description": "Optional complexity tier to route to model_fast / model / model_deep." },
+                            "model": { "type": "string", "description": "Optional explicit provider/model#variant override." },
+                            "worktree": { "type": "string", "description": "Optional git worktree name (or 'auto') for isolated execution (OpenCode v2+)." },
+                            "archived": { "type": "boolean", "description": "Create/run session as archived (defaults to config archived=true)." },
+                            "fork": { "type": "boolean", "description": "Fork the session before continuing." },
+                            "files": { "type": "array", "items": { "type": "string" }, "description": "Optional file paths to attach (-f) to the prompt." },
                             "session_id": { "type": "string", "description": "Optional explicit OpenCode session ID to continue." },
                             "continue_session": { "type": "boolean", "description": "Continue the last OpenCode session for this workspace (default: true)." },
                             "new_session": { "type": "boolean", "description": "Force a fresh OpenCode session (default: false)." }
@@ -96,16 +101,19 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
                 },
                 {
                     "name": "opencode_configure",
-                    "description": "Enable/disable the OpenCode overlay or update its model, server URL, binary path, or auto-approve setting.",
+                    "description": "Enable/disable the OpenCode overlay or update its models (default/fast/deep), server URL, binary path, archived default, or auto-approve setting.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "enabled": { "type": "boolean" },
                             "model": { "type": "string" },
+                            "model_fast": { "type": "string" },
+                            "model_deep": { "type": "string" },
                             "server_url": { "type": "string" },
                             "binary_path": { "type": "string" },
                             "auto_approve": { "type": "boolean" },
-                            "continue_session": { "type": "boolean" }
+                            "continue_session": { "type": "boolean" },
+                            "archived": { "type": "boolean" }
                         }
                     }
                 }
@@ -156,13 +164,28 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
                 .filter(|s| !s.is_empty())
                 .ok_or((-32602, "Missing required argument: task".to_string()))?;
 
+            let files = args
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
             let opts = DelegateOptions {
                 task,
                 dir: args.get("dir").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 model: args.get("model").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                complexity: args.get("complexity").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 session_id: args.get("session_id").and_then(|v| v.as_str()).map(|s| s.to_string()),
                 continue_session: args.get("continue_session").and_then(|v| v.as_bool()),
                 new_session: args.get("new_session").and_then(|v| v.as_bool()).unwrap_or(false),
+                worktree: args.get("worktree").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                archived: args.get("archived").and_then(|v| v.as_bool()),
+                fork: args.get("fork").and_then(|v| v.as_bool()).unwrap_or(false),
+                files,
             };
 
             match opencode::delegate_task(&opts) {
@@ -188,10 +211,14 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
             if let Some(v) = args.get("model").and_then(|v| v.as_str()) {
                 cfg.opencode.model = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
             }
+            if let Some(v) = args.get("model_fast").and_then(|v| v.as_str()) {
+                cfg.opencode.model_fast = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
+            }
+            if let Some(v) = args.get("model_deep").and_then(|v| v.as_str()) {
+                cfg.opencode.model_deep = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
+            }
             if let Some(v) = args.get("server_url").and_then(|v| v.as_str()) {
-                if !v.trim().is_empty() {
-                    cfg.opencode.server_url = v.trim().to_string();
-                }
+                cfg.opencode.server_url = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
             }
             if let Some(v) = args.get("binary_path").and_then(|v| v.as_str()) {
                 cfg.opencode.binary_path = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
@@ -201,6 +228,9 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
             }
             if let Some(v) = args.get("continue_session").and_then(|v| v.as_bool()) {
                 cfg.opencode.continue_session = v;
+            }
+            if let Some(v) = args.get("archived").and_then(|v| v.as_bool()) {
+                cfg.opencode.archived = v;
             }
 
             if let Err(e) = save_config(&data_dir, &cfg) {

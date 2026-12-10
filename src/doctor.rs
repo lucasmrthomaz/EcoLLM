@@ -30,11 +30,12 @@ pub fn run_doctor() -> i32 {
 
     let oc_status = opencode::get_status(None);
     println!(
-        "OpenCode      : installed={} (version={}), overlay_enabled={}, server_reachable={}",
+        "OpenCode      : installed={} (version={}, path={}), overlay_enabled={}, service_running={}",
         oc_status.installed,
         oc_status.version.as_deref().unwrap_or("n/a"),
+        oc_status.binary_path.as_deref().unwrap_or("none"),
         oc_status.enabled,
-        oc_status.server_reachable
+        oc_status.service_running
     );
 
     // Check global plugin installation dynamically without hardcoded user paths

@@ -18,12 +18,12 @@ EcoLLM transparently compresses noisy terminal outputs via `PreToolUse`, display
 - **Switch compression profile**:
   - `ecollm mode balanced` (default) | `aggressive` | `passthrough`
 
-- **OpenCode Overlay (MCP + HTTP localhost / headless CLI)**:
-  - `ecollm opencode status` — check OpenCode detection, version, and local HTTP server reachability
+- **OpenCode Overlay (v2.5.1+ native service & v1 fallback)**:
+  - `ecollm opencode status` — check detected OpenCode version, native background service status, and model tiers
+  - `ecollm opencode service start|stop|restart|status` — manage the native v2 background server (zero cold start)
   - `ecollm opencode on` / `off` — toggle automatic OpenCode delegation
-  - `ecollm opencode config --model <provider/model> --server <url> --auto-approve <true|false>`
-  - `ecollm opencode serve` — start local `opencode serve` on `127.0.0.1:4096`
-  - `ecollm delegate "<task>" [--dir <path>] [--new-session]` — delegate a task directly
+  - `ecollm opencode config --model <provider/model#variant> --model-fast <...> --model-deep <...> --archived <true|false>`
+  - `ecollm delegate "<task>" [--complexity fast|default|deep] [--worktree <name>] [--fork] [-f <file>] [--new-session]`
   - MCP tools (`ecollm-opencode`): `opencode_status`, `opencode_run`, `opencode_configure`
 
 - **Health check**:
