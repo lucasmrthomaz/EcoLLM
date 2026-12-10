@@ -1,0 +1,486 @@
+mod cache;
+mod config;
+mod doctor;
+mod exec;
+mod filters;
+mod hooks;
+mod init;
+mod mcp;
+mod metrics;
+mod opencode;
+mod tokens;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use config::{load_config, resolve_data_dir, save_config, Profile};
+use exec::ShellKind;
+use std::process;
+
+#[derive(Parser)]
+#[command(name = "ecollm", version, about = "EcoLLM Token Saver CLI and Antigravity Plugin")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Execute a base64-encoded shell command and compress its output
+    Exec {
+        #[arg(long, value_enum)]
+        shell: ShellArg,
+        #[arg(long)]
+        b64: String,
+        #[arg(long)]
+        conversation_id: Option<String>,
+    },
+    /// Compress stdin directly for standalone testing or piping
+    Compress {
+        #[arg(long, default_value = "generic")]
+        command: String,
+        #[arg(long, default_value_t = 0)]
+        exit_code: i32,
+    },
+    /// Antigravity lifecycle hook handlers
+    Hook {
+        #[command(subcommand)]
+        event: HookEvent,
+    },
+    /// Show token savings statistics
+    Stats {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        conversation: Option<String>,
+    },
+    /// Retrieve full uncompressed output from cache
+    Raw {
+        /// Cache ID (e.g. from [raw: ecollm raw <id>])
+        id: Option<String>,
+        /// List recent cached outputs
+        #[arg(long)]
+        list: bool,
+    },
+    /// View or switch the active compression profile
+    Mode {
+        #[arg(value_enum)]
+        profile: Option<Profile>,
+    },
+    /// Verify EcoLLM configuration, plugin files, and hook health
+    Doctor,
+    /// Install or update the EcoLLM Antigravity plugin, config, and PATH
+    Init {
+        /// Initial or updated compression profile
+        #[arg(long, value_enum)]
+        profile: Option<Profile>,
+        /// Skip adding EcoLLM bin directory to User PATH
+        #[arg(long)]
+        no_path: bool,
+        /// Remove the installed EcoLLM plugin bundle
+        #[arg(long)]
+        uninstall: bool,
+    },
+    /// Run the EcoLLM OpenCode stdio MCP server
+    Mcp,
+    /// Delegate a task to the local OpenCode agent and return a compact summary
+    Delegate {
+        /// Task prompt for OpenCode
+        task: String,
+        /// Target workspace directory
+        #[arg(long)]
+        dir: Option<String>,
+        /// Optional complexity tier (fast, default, deep)
+        #[arg(long)]
+        complexity: Option<String>,
+        /// Optional provider/model#variant override
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional git worktree name (or 'auto') for isolated execution (v2+)
+        #[arg(long)]
+        worktree: Option<String>,
+        /// Run session as archived (defaults to config)
+        #[arg(long)]
+        archived: Option<bool>,
+        /// Fork the session before continuing
+        #[arg(long)]
+        fork: bool,
+        /// Attach file(s) to the prompt
+        #[arg(long = "file", short = 'f')]
+        files: Vec<String>,
+        /// Explicit OpenCode session ID to continue
+        #[arg(long)]
+        session: Option<String>,
+        /// Start a fresh OpenCode session instead of continuing
+        #[arg(long)]
+        new_session: bool,
+        /// Output structured JSON result
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage the OpenCode overlay integration
+    Opencode {
+        #[command(subcommand)]
+        action: OpenCodeAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum OpenCodeAction {
+    /// Show OpenCode detection, background service, and overlay config
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable the OpenCode overlay
+    On,
+    /// Disable the OpenCode overlay
+    Off,
+    /// Configure OpenCode overlay settings
+    Config {
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        model_fast: Option<String>,
+        #[arg(long)]
+        model_deep: Option<String>,
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        binary: Option<String>,
+        #[arg(long)]
+        auto_approve: Option<bool>,
+        #[arg(long)]
+        continue_session: Option<bool>,
+        #[arg(long)]
+        archived: Option<bool>,
+    },
+    /// Manage the native OpenCode v2 background service
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
+    /// Start a local headless OpenCode HTTP server (opencode serve)
+    Serve {
+        #[arg(long, default_value_t = 4096)]
+        port: u16,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    Start,
+    Stop,
+    Restart,
+    Status,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ShellArg {
+    Pwsh,
+    Sh,
+}
+
+#[derive(Subcommand)]
+enum HookEvent {
+    PreTool,
+    PreInvocation,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let code = match cli.command {
+        Commands::Exec {
+            shell,
+            b64,
+            conversation_id,
+        } => {
+            let kind = match shell {
+                ShellArg::Pwsh => ShellKind::Pwsh,
+                ShellArg::Sh => ShellKind::Sh,
+            };
+            exec::run_exec(kind, &b64, conversation_id)
+        }
+        Commands::Compress { command, exit_code } => exec::run_compress(&command, exit_code),
+        Commands::Hook { event } => match event {
+            HookEvent::PreTool => hooks::run_pre_tool(),
+            HookEvent::PreInvocation => hooks::run_pre_invocation(),
+        },
+        Commands::Stats { json, conversation } => {
+            let data_dir = resolve_data_dir();
+            let entries = metrics::read_metrics(&data_dir);
+            let summary = metrics::compute_stats(&entries, conversation.as_deref());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                print!("{}", metrics::format_stats_human(&summary));
+            }
+            0
+        }
+        Commands::Raw { id, list } => {
+            let data_dir = resolve_data_dir();
+            if list || id.is_none() {
+                match cache::list_recent(&data_dir, 15) {
+                    Ok(items) if items.is_empty() => {
+                        println!("No cached raw outputs found.");
+                        0
+                    }
+                    Ok(items) => {
+                        for (cid, size) in items {
+                            println!("{cid}  ({size} bytes)");
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ecollm: failed to list cache: {e}");
+                        1
+                    }
+                }
+            } else if let Some(cid) = id {
+                match cache::read_raw(&data_dir, &cid) {
+                    Ok(content) => {
+                        print!("{content}");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ecollm: failed to read raw cache '{cid}': {e}");
+                        1
+                    }
+                }
+            } else {
+                0
+            }
+        }
+        Commands::Mode { profile } => {
+            let data_dir = resolve_data_dir();
+            let mut cfg = load_config(&data_dir);
+            if let Some(p) = profile {
+                cfg.profile = p;
+                if let Err(e) = save_config(&data_dir, &cfg) {
+                    eprintln!("ecollm: failed to save config: {e}");
+                    process::exit(1);
+                }
+                println!("EcoLLM profile set to: {}", cfg.profile);
+            } else {
+                println!("Current EcoLLM profile: {}", cfg.profile);
+            }
+            0
+        }
+        Commands::Doctor => doctor::run_doctor(),
+        Commands::Init {
+            profile,
+            no_path,
+            uninstall,
+        } => init::run_init(profile, no_path, uninstall),
+        Commands::Mcp => mcp::run_mcp_server(),
+        Commands::Delegate {
+            task,
+            dir,
+            complexity,
+            model,
+            worktree,
+            archived,
+            fork,
+            files,
+            session,
+            new_session,
+            json,
+        } => {
+            let opts = opencode::DelegateOptions {
+                task,
+                dir,
+                model,
+                complexity,
+                session_id: session,
+                continue_session: None,
+                new_session,
+                worktree,
+                archived,
+                fork,
+                files,
+            };
+            match opencode::delegate_task(&opts) {
+                Ok(res) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        print!("{}", opencode::format_delegate_report(&res));
+                    }
+                    res.exit_code
+                }
+                Err(e) => {
+                    eprintln!("ecollm: {e}");
+                    1
+                }
+            }
+        }
+        Commands::Opencode { action } => {
+            let data_dir = resolve_data_dir();
+            match action {
+                OpenCodeAction::Status { json } => {
+                    let cwd = std::env::current_dir().ok();
+                    let status = opencode::get_status(cwd.as_deref());
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&status)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        println!("OpenCode Overlay Status");
+                        println!("=======================");
+                        println!("Installed       : {}", status.installed);
+                        println!(
+                            "Version         : {}",
+                            status.version.as_deref().unwrap_or("n/a")
+                        );
+                        println!(
+                            "Binary          : {}",
+                            status.binary_path.as_deref().unwrap_or("not found")
+                        );
+                        println!(
+                            "API generation  : {}",
+                            status
+                                .major_version
+                                .map(|m| format!("v{m}"))
+                                .unwrap_or_else(|| "n/a".to_string())
+                        );
+                        println!("Overlay enabled : {}", status.enabled);
+                        println!("Native service  : running={}", status.service_running);
+                        println!(
+                            "Custom server   : {} (reachable={})",
+                            status.server_url.as_deref().unwrap_or("auto (native service)"),
+                            status.server_reachable
+                        );
+                        println!(
+                            "Models (def/fast/deep): {} / {} / {}",
+                            status.model.as_deref().unwrap_or("default"),
+                            status.model_fast.as_deref().unwrap_or("default"),
+                            status.model_deep.as_deref().unwrap_or("default")
+                        );
+                        println!("Auto-approve    : {}", status.auto_approve);
+                        println!("Continue session: {}", status.continue_session);
+                        println!("Archived default: {}", status.archived);
+                        if let Some(ref sid) = status.workspace_session {
+                            println!("Workspace sess  : {sid}");
+                        }
+                    }
+                    0
+                }
+                OpenCodeAction::On => {
+                    let mut cfg = load_config(&data_dir);
+                    cfg.opencode.enabled = true;
+                    if let Err(e) = save_config(&data_dir, &cfg) {
+                        eprintln!("ecollm: failed to save config: {e}");
+                        return;
+                    }
+                    println!("OpenCode overlay enabled.");
+                    0
+                }
+                OpenCodeAction::Off => {
+                    let mut cfg = load_config(&data_dir);
+                    cfg.opencode.enabled = false;
+                    if let Err(e) = save_config(&data_dir, &cfg) {
+                        eprintln!("ecollm: failed to save config: {e}");
+                        return;
+                    }
+                    println!("OpenCode overlay disabled.");
+                    0
+                }
+                OpenCodeAction::Config {
+                    model,
+                    model_fast,
+                    model_deep,
+                    server,
+                    binary,
+                    auto_approve,
+                    continue_session,
+                    archived,
+                } => {
+                    let mut cfg = load_config(&data_dir);
+                    if let Some(m) = model {
+                        cfg.opencode.model = if m.trim().is_empty() { None } else { Some(m) };
+                    }
+                    if let Some(m) = model_fast {
+                        cfg.opencode.model_fast = if m.trim().is_empty() { None } else { Some(m) };
+                    }
+                    if let Some(m) = model_deep {
+                        cfg.opencode.model_deep = if m.trim().is_empty() { None } else { Some(m) };
+                    }
+                    if let Some(s) = server {
+                        cfg.opencode.server_url = if s.trim().is_empty() { None } else { Some(s) };
+                    }
+                    if let Some(b) = binary {
+                        cfg.opencode.binary_path = if b.trim().is_empty() { None } else { Some(b) };
+                    }
+                    if let Some(a) = auto_approve {
+                        cfg.opencode.auto_approve = a;
+                    }
+                    if let Some(c) = continue_session {
+                        cfg.opencode.continue_session = c;
+                    }
+                    if let Some(ar) = archived {
+                        cfg.opencode.archived = ar;
+                    }
+                    if let Err(e) = save_config(&data_dir, &cfg) {
+                        eprintln!("ecollm: failed to save config: {e}");
+                        return;
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&cfg.opencode)
+                            .unwrap_or_else(|_| "{}".to_string())
+                    );
+                    0
+                }
+                OpenCodeAction::Service { cmd } => {
+                    let cfg = load_config(&data_dir);
+                    let Some(detected) = opencode::detect_opencode(&cfg) else {
+                        eprintln!("ecollm: OpenCode binary not found.");
+                        process::exit(1);
+                    };
+                    let sub = match cmd {
+                        ServiceCmd::Start => "start",
+                        ServiceCmd::Stop => "stop",
+                        ServiceCmd::Restart => "restart",
+                        ServiceCmd::Status => "status",
+                    };
+                    let args = vec!["service".to_string(), sub.to_string()];
+                    match opencode::build_opencode_command(&detected.path, &args).status() {
+                        Ok(s) => s.code().unwrap_or(0),
+                        Err(e) => {
+                            eprintln!("ecollm: failed to run opencode service {sub}: {e}");
+                            1
+                        }
+                    }
+                }
+                OpenCodeAction::Serve { port } => {
+                    let cfg = load_config(&data_dir);
+                    let Some(detected) = opencode::detect_opencode(&cfg) else {
+                        eprintln!("ecollm: OpenCode binary not found.");
+                        return;
+                    };
+                    let args = vec![
+                        "serve".to_string(),
+                        "--port".to_string(),
+                        port.to_string(),
+                    ];
+                    println!("Starting OpenCode HTTP server on http://127.0.0.1:{port} ...");
+                    let status = opencode::build_opencode_command(&detected.path, &args).status();
+                    match status {
+                        Ok(s) => s.code().unwrap_or(0),
+                        Err(e) => {
+                            eprintln!("ecollm: failed to start opencode serve: {e}");
+                            1
+                        }
+                    }
+                }
+            }
+        }
+    };
+    process::exit(code);
+}

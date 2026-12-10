@@ -1,0 +1,23 @@
+{
+  "ecollm-compressor": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bin\\ecollm.exe hook pre-tool",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "bin\\ecollm.exe hook pre-invocation",
+        "timeout": 5
+      }
+    ]
+  }
+}

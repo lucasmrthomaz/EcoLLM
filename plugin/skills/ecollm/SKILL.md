@@ -1,0 +1,30 @@
+---
+name: ecollm
+description: Manage EcoLLM Token Saver — view token savings stats, retrieve raw uncompressed command outputs, switch compression profiles, diagnose hook health, and orchestrate OpenCode overlay delegation.
+---
+
+# EcoLLM Token Saver & OpenCode Overlay
+
+EcoLLM transparently compresses noisy terminal outputs via `PreToolUse`, displays zero-token savings/context notices via `PreInvocation`, and bridges to a local OpenCode installation via MCP (`ecollm-opencode`) and CLI.
+
+## Commands
+
+- **View token savings**:
+  - `ecollm stats` (add `--json` or `--conversation <id>`)
+
+- **Retrieve full uncompressed output** (when a compressed result shows `raw: ecollm raw <id>`):
+  - `ecollm raw <id>` (or `ecollm raw --list`)
+
+- **Switch compression profile**:
+  - `ecollm mode balanced` (default) | `aggressive` | `passthrough`
+
+- **OpenCode Overlay (v2.5.1+ native service & v1 fallback)**:
+  - `ecollm opencode status` — check detected OpenCode version, native background service status, and model tiers
+  - `ecollm opencode service start|stop|restart|status` — manage the native v2 background server (zero cold start)
+  - `ecollm opencode on` / `off` — toggle automatic OpenCode delegation
+  - `ecollm opencode config --model <provider/model#variant> --model-fast <...> --model-deep <...> --archived <true|false>`
+  - `ecollm delegate "<task>" [--complexity fast|default|deep] [--worktree <name>] [--fork] [-f <file>] [--new-session]`
+  - MCP tools (`ecollm-opencode`): `opencode_status`, `opencode_run`, `opencode_configure`
+
+- **Health check**:
+  - `ecollm doctor`

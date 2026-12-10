@@ -1,0 +1,13 @@
+{
+  "name": "ecollm",
+  "displayName": "EcoLLM Token Saver",
+  "version": "0.1.0-alpha.1",
+  "description": "Compresses noisy terminal outputs, caches raw logs on demand, tracks token savings, alerts on context budget, and includes the auto-capture skill for saving reusable Skills and Hooks.",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/lucasmrthomaz/EcoLLM",
+  "suggestedPrompts": [
+    "Show my EcoLLM token savings stats for this session and overall",
+    "Switch EcoLLM compression mode between balanced, aggressive, and passthrough",
+    "Run EcoLLM doctor to verify hook health and inspect recent raw cached outputs"
+  ]
+}

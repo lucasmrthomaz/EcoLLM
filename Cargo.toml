@@ -1,0 +1,14 @@
+[package]
+name = "ecollm"
+version = "0.1.0-alpha.1"
+edition = "2021"
+description = "Token Saver CLI and Antigravity Plugin hook engine"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4.5", features = ["derive"] }
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

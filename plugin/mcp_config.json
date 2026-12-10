@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "ecollm-opencode": {
+      "command": "cmd",
+      "args": [
+        "/c",
+        "%USERPROFILE%\\.gemini\\config\\plugins\\ecollm\\bin\\ecollm.exe",
+        "mcp"
+      ]
+    }
+  }
+}
