@@ -1,0 +1,63 @@
+use crate::cache;
+use crate::config::{load_config, resolve_data_dir, Config};
+use crate::hooks;
+use std::env;
+use std::path::Path;
+
+pub fn run_doctor() -> i32 {
+    let data_dir = resolve_data_dir();
+    let cfg = load_config(&data_dir);
+
+    println!("EcoLLM Doctor");
+    println!("=============");
+    println!("Data dir      : {}", data_dir.display());
+    println!("Profile       : {}", cfg.profile);
+    println!("Context budget: {} tokens", cfg.context_budget_tokens);
+    println!(
+        "Notice step   : {} tokens",
+        cfg.savings_notice_step_tokens
+    );
+    println!(
+        "Cache limits  : {} files / {} MB",
+        cfg.max_cache_files,
+        cfg.max_cache_bytes / (1024 * 1024)
+    );
+
+    if let Ok(recent) = cache::list_recent(&data_dir, 5) {
+        println!("Cached outputs: {} recent entries", recent.len());
+    }
+
+    // Check global plugin installation dynamically without hardcoded user paths
+    if let Some(plugin_dir) = resolve_global_plugin_dir() {
+        let manifest_ok = plugin_dir.join("plugin.json").exists();
+        let hooks_ok = plugin_dir.join("hooks.json").exists();
+        let rules_ok = plugin_dir.join("rules").join("AGENTS.md").exists();
+        let skill_ok = plugin_dir.join("skills").join("ecollm").join("SKILL.md").exists();
+        println!(
+            "Plugin bundle : {} (manifest={}, hooks={}, rules={}, skill={})",
+            plugin_dir.display(),
+            manifest_ok,
+            hooks_ok,
+            rules_ok,
+            skill_ok
+        );
+    }
+
+    // In-process hook serialization self-check
+    let sample_hook = r#"{"conversationId":"doctor","toolCall":{"name":"run_command","args":{"CommandLine":"git status"}}}"#;
+    let exe = env::current_exe().unwrap_or_else(|_| Path::new("ecollm").to_path_buf());
+    let out = hooks::handle_pre_tool_payload(sample_hook, &Config::default(), &exe);
+    let hook_ok = out.decision == "allow" && out.overwrite.is_some();
+    println!("Hook self-test: {}", if hook_ok { "PASS" } else { "FAIL" });
+
+    if hook_ok { 0 } else { 1 }
+}
+
+fn resolve_global_plugin_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    let base = env::var("USERPROFILE").ok().map(std::path::PathBuf::from);
+    #[cfg(not(windows))]
+    let base = env::var("HOME").ok().map(std::path::PathBuf::from);
+
+    base.map(|b| b.join(".gemini").join("config").join("plugins").join("ecollm"))
+}
