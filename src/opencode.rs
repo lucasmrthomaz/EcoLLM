@@ -795,6 +795,44 @@ fn as_f64(v: &Value, key: &str) -> f64 {
     v.get(key).and_then(|x| x.as_f64()).unwrap_or(0.0)
 }
 
+type TokenBundle = (usize, usize, usize, usize, usize);
+const ZERO_TOKENS: TokenBundle = (0, 0, 0, 0, 0);
+
+/// Reads the v2.5.1 nested schema: `{ "input", "output", "reasoning", "cache": { "read", "write" } }`.
+fn read_nested_tokens(v: &Value) -> Option<TokenBundle> {
+    let tokens = v.get("tokens")?;
+    if !tokens.is_object() {
+        return None;
+    }
+    let cache = tokens.get("cache");
+    Some((
+        as_usize(tokens, "input"),
+        as_usize(tokens, "output"),
+        as_usize(tokens, "reasoning"),
+        cache.map(|c| as_usize(c, "read")).unwrap_or(0),
+        cache.map(|c| as_usize(c, "write")).unwrap_or(0),
+    ))
+}
+
+/// Flat fallback (`inputTokens` / `input_tokens` / `cacheReadTokens` ...).
+fn read_flat_tokens(v: &Value) -> TokenBundle {
+    (
+        as_usize(v, "inputTokens").saturating_add(as_usize(v, "input_tokens")),
+        as_usize(v, "outputTokens").saturating_add(as_usize(v, "output_tokens")),
+        as_usize(v, "reasoningTokens").saturating_add(as_usize(v, "reasoning_tokens")),
+        as_usize(v, "cacheReadTokens")
+            .saturating_add(as_usize(v, "cache_read_tokens"))
+            .saturating_add(as_usize(v, "cacheRead")),
+        as_usize(v, "cacheWriteTokens")
+            .saturating_add(as_usize(v, "cache_write_tokens"))
+            .saturating_add(as_usize(v, "cacheWrite")),
+    )
+}
+
+fn read_tokens(v: &Value) -> TokenBundle {
+    read_nested_tokens(v).unwrap_or_else(|| read_flat_tokens(v))
+}
+
 pub fn parse_opencode_stats_json(raw: &str) -> OpenCodeTodayStats {
     let mut out = OpenCodeTodayStats::default();
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
@@ -802,49 +840,73 @@ pub fn parse_opencode_stats_json(raw: &str) -> OpenCodeTodayStats {
     };
 
     let totals = val.get("totals").unwrap_or(&val);
-    out.sessions = as_usize(totals, "sessions");
-    out.prompts = as_usize(totals, "prompts");
-    out.steps = as_usize(totals, "steps");
-    out.input_tokens = as_usize(totals, "inputTokens").saturating_add(as_usize(totals, "input_tokens"));
-    out.output_tokens = as_usize(totals, "outputTokens").saturating_add(as_usize(totals, "output_tokens"));
-    out.reasoning_tokens = as_usize(totals, "reasoningTokens").saturating_add(as_usize(totals, "reasoning_tokens"));
-    out.cache_read_tokens = as_usize(totals, "cacheReadTokens")
-        .saturating_add(as_usize(totals, "cache_read_tokens"))
-        .saturating_add(as_usize(totals, "cacheRead"));
-    out.cache_write_tokens = as_usize(totals, "cacheWriteTokens")
-        .saturating_add(as_usize(totals, "cache_write_tokens"))
-        .saturating_add(as_usize(totals, "cacheWrite"));
-    out.cost = if totals.get("cost").is_some() { as_f64(totals, "cost") } else { as_f64(&val, "cost") };
+
+    out.sessions = as_usize(totals, "sessions").max(as_usize(&val, "sessions"));
+    out.prompts = as_usize(totals, "prompts").max(as_usize(&val, "prompts"));
+    out.steps = as_usize(totals, "steps").max(as_usize(&val, "steps"));
+
+    // Top-level v2.5.1 `tokens` object, or flat keys as a fallback.
+    let nested = read_nested_tokens(totals).or_else(|| read_nested_tokens(&val));
+    let flat = {
+        let a = read_flat_tokens(totals);
+        if a != ZERO_TOKENS {
+            a
+        } else {
+            read_flat_tokens(&val)
+        }
+    };
+    let (input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens) =
+        nested.unwrap_or(flat);
+    let has_top_tokens = nested.is_some() || flat != ZERO_TOKENS;
+
+    out.input_tokens = input_tokens;
+    out.output_tokens = output_tokens;
+    out.reasoning_tokens = reasoning_tokens;
+    out.cache_read_tokens = cache_read_tokens;
+    out.cache_write_tokens = cache_write_tokens;
+    out.cost = if totals.get("cost").is_some() {
+        as_f64(totals, "cost")
+    } else {
+        as_f64(&val, "cost")
+    };
 
     if let Some(models) = val.get("models").and_then(|m| m.as_array()) {
         for m in models {
+            let model = m.get("model");
+            let id = model
+                .and_then(|x| x.get("id"))
+                .or_else(|| m.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let provider_id = model
+                .and_then(|x| x.get("providerID").or_else(|| x.get("providerId")))
+                .or_else(|| m.get("providerID").or_else(|| m.get("providerId")))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let (mi, mo, mr, mcr, _mcw) = read_tokens(m);
             let usage = OpenCodeModelUsage {
-                id: m.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                provider_id: m.get("providerID")
-                    .or_else(|| m.get("providerId"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
+                id,
+                provider_id,
                 steps: as_usize(m, "steps"),
-                input_tokens: as_usize(m, "inputTokens").saturating_add(as_usize(m, "input_tokens")),
-                output_tokens: as_usize(m, "outputTokens").saturating_add(as_usize(m, "output_tokens")),
-                reasoning_tokens: as_usize(m, "reasoningTokens").saturating_add(as_usize(m, "reasoning_tokens")),
-                cache_read_tokens: as_usize(m, "cacheReadTokens")
-                    .saturating_add(as_usize(m, "cache_read_tokens")),
+                input_tokens: mi,
+                output_tokens: mo,
+                reasoning_tokens: mr,
+                cache_read_tokens: mcr,
                 cost: as_f64(m, "cost"),
             };
-            // If totals were missing/zero, accumulate from models.
-            if out.input_tokens == 0 && out.output_tokens == 0 && out.reasoning_tokens == 0 {
-                out.input_tokens += usage.input_tokens;
-                out.output_tokens += usage.output_tokens;
-                out.reasoning_tokens += usage.reasoning_tokens;
-                out.cache_read_tokens += usage.cache_read_tokens;
+            // If the report has no top-level token totals, accumulate from models.
+            if !has_top_tokens {
+                out.input_tokens = out.input_tokens.saturating_add(usage.input_tokens);
+                out.output_tokens = out.output_tokens.saturating_add(usage.output_tokens);
+                out.reasoning_tokens = out.reasoning_tokens.saturating_add(usage.reasoning_tokens);
+                out.cache_read_tokens = out.cache_read_tokens.saturating_add(usage.cache_read_tokens);
                 out.cost += usage.cost;
             }
-            out.steps = out.steps.max(usage.steps + out.steps.saturating_sub(usage.steps)); // keep totals if present
             out.models.push(usage);
         }
-        if totals.get("steps").is_none() {
+        if out.steps == 0 {
             out.steps = out.models.iter().map(|m| m.steps).sum();
         }
     }
@@ -978,38 +1040,40 @@ mod tests {
 
     #[test]
     fn parses_opencode_stats_json() {
+        // Actual `opencode stats --days 0 --cost --models --json` (v2.5.1) shape.
         let raw = r#"{
-  "totals": {
-    "sessions": 3,
-    "prompts": 12,
-    "steps": 44,
-    "inputTokens": 120000,
-    "outputTokens": 45000,
-    "reasoningTokens": 8000,
-    "cacheReadTokens": 30000,
-    "cacheWriteTokens": 5000,
-    "cost": 1.2345
+  "sessions": 3,
+  "prompts": 12,
+  "steps": 44,
+  "cost": 1.2345,
+  "tokens": {
+    "input": 120000,
+    "output": 45000,
+    "reasoning": 8000,
+    "cache": { "read": 30000, "write": 5000 }
   },
   "models": [
     {
-      "id": "claude-sonnet-4",
-      "providerID": "anthropic",
+      "model": { "id": "claude-sonnet-4", "providerID": "anthropic" },
       "steps": 30,
-      "inputTokens": 100000,
-      "outputTokens": 35000,
-      "reasoningTokens": 5000,
-      "cacheReadTokens": 20000,
-      "cost": 0.9
+      "cost": 0.9,
+      "tokens": {
+        "input": 100000,
+        "output": 35000,
+        "reasoning": 5000,
+        "cache": { "read": 20000, "write": 3000 }
+      }
     },
     {
-      "id": "gpt-5-mini",
-      "providerID": "openai",
+      "model": { "id": "gpt-5-mini", "providerID": "openai" },
       "steps": 14,
-      "inputTokens": 20000,
-      "outputTokens": 10000,
-      "reasoningTokens": 3000,
-      "cacheReadTokens": 10000,
-      "cost": 0.3345
+      "cost": 0.3345,
+      "tokens": {
+        "input": 20000,
+        "output": 10000,
+        "reasoning": 3000,
+        "cache": { "read": 10000, "write": 2000 }
+      }
     }
   ]
 }"#;
@@ -1029,6 +1093,8 @@ mod tests {
         assert_eq!(stats.models.len(), 2);
         assert_eq!(stats.models[0].id, "claude-sonnet-4");
         assert_eq!(stats.models[0].provider_id, "anthropic");
+        assert_eq!(stats.models[0].input_tokens, 100000);
+        assert_eq!(stats.models[0].cache_read_tokens, 20000);
         assert_eq!(stats.models[1].output_tokens, 10000);
     }
 }
