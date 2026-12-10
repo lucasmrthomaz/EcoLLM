@@ -1,5 +1,6 @@
 use crate::config::Config;
-use chrono::{Local, Utc};
+use crate::opencode::OpenCodeTodayStats;
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -132,38 +133,117 @@ pub fn compute_stats(entries: &[MetricEntry], conversation_filter: Option<&str>)
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GaugeSnapshot {
+    // Antigravity (local) fields
     pub daily_quota_tokens: usize,
+    pub antigravity_transcript_tokens_today: usize,
+    pub antigravity_conversations_today: usize,
     pub today_antigravity_used_tokens: usize,
     pub today_without_ecollm_tokens: usize,
     pub today_saved_tokens: usize,
     pub today_terminal_saved_tokens: usize,
     pub today_opencode_saved_tokens: usize,
     pub today_opencode_runs: usize,
-    pub all_time_saved_tokens: usize,
-    pub all_time_raw_tokens: usize,
-    pub all_time_saved_percent: f64,
     pub used_percent: f64,
     pub without_ecollm_percent: f64,
     pub remaining_percent: f64,
     pub zone: String,
+
+    // OpenCode fields
+    pub opencode_daily_quota_tokens: usize,
+    pub opencode_stats: OpenCodeTodayStats,
+    pub opencode_used_percent: Option<f64>,
+    pub opencode_remaining_percent: Option<f64>,
+    pub opencode_zone: String,
+
+    // Combined fields
+    pub combined_total_tokens: usize,
+    pub opencode_offload_percent: f64,
     pub autonomy_multiplier: f64,
+
+    // Meta / all-time
+    pub all_time_saved_tokens: usize,
+    pub all_time_raw_tokens: usize,
+    pub all_time_saved_percent: f64,
     pub profile: String,
     pub opencode_enabled: bool,
     pub opencode_installed: bool,
     pub opencode_version: Option<String>,
 }
 
-pub fn build_gauge_snapshot(
+fn antigravity_brain_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Ok(up) = std::env::var("USERPROFILE") {
+            let trimmed = up.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join(".gemini").join("antigravity").join("brain"));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join(".gemini").join("antigravity").join("brain"));
+            }
+        }
+    }
+    None
+}
+
+/// Scans Antigravity brain transcripts modified today (local date).
+/// Returns (conversations_today, estimated_tokens_today) where tokens ~= sum(file_len/4).
+pub fn scan_antigravity_transcripts_today() -> (usize, usize) {
+    let today = Local::now().date_naive();
+    let Some(base) = antigravity_brain_dir() else {
+        return (0, 0);
+    };
+    let Ok(entries) = fs::read_dir(&base) else {
+        return (0, 0);
+    };
+
+    let mut conversations_today: usize = 0;
+    let mut estimated_tokens_today: usize = 0;
+    for entry in entries.flatten() {
+        let transcript = entry
+            .path()
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let Ok(meta) = fs::metadata(&transcript) else {
+            continue;
+        };
+        let modified_today = meta
+            .modified()
+            .ok()
+            .map(|t| DateTime::<Local>::from(t).date_naive() == today)
+            .unwrap_or(false);
+        if modified_today {
+            conversations_today += 1;
+            estimated_tokens_today += (meta.len() / 4) as usize;
+        }
+    }
+    (conversations_today, estimated_tokens_today)
+}
+
+pub fn build_gauge_snapshot_with_sources(
     cfg: &Config,
     summary: &StatsSummary,
     oc_installed: bool,
     oc_version: Option<String>,
+    oc_stats: &OpenCodeTodayStats,
+    agy_convs: usize,
+    agy_transcript_tokens: usize,
 ) -> GaugeSnapshot {
     let daily_quota = cfg.daily_quota_tokens.max(1);
+    let today_antigravity_used_tokens = summary.today_compressed_tokens.max(agy_transcript_tokens);
+    let today_without_ecollm_tokens = today_antigravity_used_tokens + summary.today_saved_tokens;
+
     let used_percent =
-        ((summary.today_compressed_tokens as f64 / daily_quota as f64) * 100.0).min(100.0);
+        ((today_antigravity_used_tokens as f64 / daily_quota as f64) * 100.0).min(100.0);
     let without_ecollm_percent =
-        ((summary.today_raw_tokens as f64 / daily_quota as f64) * 100.0).min(100.0);
+        ((today_without_ecollm_tokens as f64 / daily_quota as f64) * 100.0).min(100.0);
     let remaining_percent = (100.0 - used_percent).max(0.0);
     let zone = if remaining_percent > 45.0 {
         "green".to_string()
@@ -172,35 +252,87 @@ pub fn build_gauge_snapshot(
     } else {
         "red".to_string()
     };
-    let autonomy_multiplier = if summary.today_compressed_tokens > 0 {
-        summary.today_raw_tokens as f64 / summary.today_compressed_tokens as f64
-    } else if summary.today_raw_tokens > 0 {
-        summary.today_raw_tokens as f64
+
+    let (opencode_used_percent, opencode_remaining_percent, opencode_zone) =
+        if cfg.opencode_daily_quota_tokens == 0 {
+            (None, None, "free".to_string())
+        } else {
+            let q = cfg.opencode_daily_quota_tokens.max(1) as f64;
+            let used = ((oc_stats.total_active_tokens as f64 / q) * 100.0).min(100.0);
+            let rem = (100.0 - used).max(0.0);
+            let z = if rem > 45.0 {
+                "green".to_string()
+            } else if rem >= 20.0 {
+                "amber".to_string()
+            } else {
+                "red".to_string()
+            };
+            (Some(used), Some(rem), z)
+        };
+
+    let combined_total_tokens = today_antigravity_used_tokens + oc_stats.total_active_tokens;
+    let opencode_offload_percent = if combined_total_tokens > 0 {
+        (oc_stats.total_active_tokens as f64 / combined_total_tokens as f64) * 100.0
+    } else {
+        0.0
+    };
+    let autonomy_multiplier = if today_antigravity_used_tokens > 0 {
+        today_without_ecollm_tokens as f64 / today_antigravity_used_tokens as f64
+    } else if today_without_ecollm_tokens > 0 {
+        today_without_ecollm_tokens as f64
     } else {
         1.0
     };
 
     GaugeSnapshot {
         daily_quota_tokens: cfg.daily_quota_tokens,
-        today_antigravity_used_tokens: summary.today_compressed_tokens,
-        today_without_ecollm_tokens: summary.today_raw_tokens,
+        antigravity_transcript_tokens_today: agy_transcript_tokens,
+        antigravity_conversations_today: agy_convs,
+        today_antigravity_used_tokens,
+        today_without_ecollm_tokens,
         today_saved_tokens: summary.today_saved_tokens,
         today_terminal_saved_tokens: summary.today_terminal_saved_tokens,
         today_opencode_saved_tokens: summary.today_opencode_saved_tokens,
         today_opencode_runs: summary.today_opencode_runs,
-        all_time_saved_tokens: summary.total_saved_tokens,
-        all_time_raw_tokens: summary.total_raw_tokens,
-        all_time_saved_percent: summary.saved_percent,
         used_percent,
         without_ecollm_percent,
         remaining_percent,
         zone,
+        opencode_daily_quota_tokens: cfg.opencode_daily_quota_tokens,
+        opencode_stats: oc_stats.clone(),
+        opencode_used_percent,
+        opencode_remaining_percent,
+        opencode_zone,
+        combined_total_tokens,
+        opencode_offload_percent,
         autonomy_multiplier,
+        all_time_saved_tokens: summary.total_saved_tokens,
+        all_time_raw_tokens: summary.total_raw_tokens,
+        all_time_saved_percent: summary.saved_percent,
         profile: cfg.profile.to_string(),
         opencode_enabled: cfg.opencode.enabled,
         opencode_installed: oc_installed,
         opencode_version: oc_version,
     }
+}
+
+pub fn build_gauge_snapshot(
+    cfg: &Config,
+    summary: &StatsSummary,
+    oc_installed: bool,
+    oc_version: Option<String>,
+    oc_stats: &OpenCodeTodayStats,
+) -> GaugeSnapshot {
+    let (agy_convs, agy_transcript_tokens) = scan_antigravity_transcripts_today();
+    build_gauge_snapshot_with_sources(
+        cfg,
+        summary,
+        oc_installed,
+        oc_version,
+        oc_stats,
+        agy_convs,
+        agy_transcript_tokens,
+    )
 }
 
 pub fn format_stats_human(summary: &StatsSummary) -> String {
@@ -338,14 +470,42 @@ mod tests {
         let cfg = Config {
             profile: Profile::Balanced,
             daily_quota_tokens: 1000,
+            opencode_daily_quota_tokens: 0,
             ..Default::default()
         };
+        let oc_stats = OpenCodeTodayStats {
+            available: true,
+            sessions: 1,
+            prompts: 2,
+            steps: 3,
+            input_tokens: 100,
+            output_tokens: 50,
+            reasoning_tokens: 20,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_active_tokens: 170,
+            cost: 0.01,
+            models: vec![],
+        };
 
-        let green = build_gauge_snapshot(&cfg, &summary, true, Some("2.5.1".to_string()));
+        let green = build_gauge_snapshot_with_sources(
+            &cfg,
+            &summary,
+            true,
+            Some("2.5.1".to_string()),
+            &oc_stats,
+            0,
+            0, // avoid reading the host ~/.gemini/antigravity/brain
+        );
         assert_eq!(green.zone, "green"); // remaining 70%
-        assert_eq!(green.today_antigravity_used_tokens, 300);
-        assert_eq!(green.today_without_ecollm_tokens, 1500);
+        assert_eq!(green.today_antigravity_used_tokens, 300); // max(compressed, transcript)
+        assert_eq!(green.today_without_ecollm_tokens, 1500); // used + saved
+        assert_eq!(green.antigravity_conversations_today, 0);
         assert!(green.autonomy_multiplier > 4.9 && green.autonomy_multiplier < 5.1);
+        assert_eq!(green.opencode_zone, "free");
+        assert!(green.opencode_used_percent.is_none());
+        assert_eq!(green.combined_total_tokens, 470); // 300 + 170
+        assert!(green.opencode_offload_percent > 36.0 && green.opencode_offload_percent < 37.0);
         assert_eq!(green.profile, "balanced");
         assert!(green.opencode_installed);
         assert_eq!(green.opencode_version.as_deref(), Some("2.5.1"));
@@ -354,14 +514,23 @@ mod tests {
         let mut amber_summary = summary.clone();
         amber_summary.today_compressed_tokens = 700;
         amber_summary.today_raw_tokens = 1000;
-        let amber = build_gauge_snapshot(&cfg, &amber_summary, false, None);
+        let amber = build_gauge_snapshot_with_sources(&cfg, &amber_summary, false, None, &OpenCodeTodayStats::default(), 0, 0);
         assert_eq!(amber.zone, "amber");
 
         // red: used 90% => remaining 10%
         let mut red_summary = summary.clone();
         red_summary.today_compressed_tokens = 900;
         red_summary.today_raw_tokens = 1000;
-        let red = build_gauge_snapshot(&cfg, &red_summary, false, None);
+        let red = build_gauge_snapshot_with_sources(&cfg, &red_summary, false, None, &OpenCodeTodayStats::default(), 0, 0);
         assert_eq!(red.zone, "red");
+
+        // OpenCode capped quota -> zone computed
+        // 170/200 = 85% used, 15% remaining -> red
+        let mut capped_cfg = cfg.clone();
+        capped_cfg.opencode_daily_quota_tokens = 200;
+        let capped = build_gauge_snapshot_with_sources(&capped_cfg, &summary, true, None, &oc_stats, 0, 0);
+        assert_eq!(capped.opencode_zone, "red");
+        assert!((capped.opencode_used_percent.unwrap() - 85.0).abs() < 0.1);
+        assert!((capped.opencode_remaining_percent.unwrap() - 15.0).abs() < 0.1);
     }
 }

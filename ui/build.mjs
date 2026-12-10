@@ -1,5 +1,5 @@
 import { build } from "esbuild";
-import { mkdirSync, readFileSync, writeFileSync } from "fs";
+import { mkdirSync, writeFileSync } from "fs";
 import { dirname, resolve } from "path";
 import { fileURLToPath } from "url";
 
@@ -26,7 +26,7 @@ const html = `<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="light dark" />
-  <title>EcoLLM Quota Gauge</title>
+  <title>EcoLLM Gauge</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -35,166 +35,154 @@ const html = `<!doctype html>
       --surface2: var(--color-background-tertiary, #1b2540);
       --text: var(--color-text-primary, #e8eefc);
       --muted: var(--color-text-secondary, #a9b7d0);
-      --border: var(--color-border-primary, rgba(255,255,255,0.12));
+      --border: var(--color-border-primary, rgba(148,163,184,.22));
       --green: #10b981;
       --amber: #f59e0b;
       --red: #ef4444;
-      --radius: var(--border-radius-md, 10px);
-      --font: var(--font-sans, system-ui, -apple-system, Segoe UI, Roboto, sans-serif);
+      --teal: #14b8a6;
+      --radius: var(--border-radius-md, 12px);
+      --font: var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
       --mono: var(--font-mono, ui-monospace, SFMono-Regular, Consolas, monospace);
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html, body { margin: 0; padding: 0; background: transparent; }
     body {
-      margin: 0; padding: 14px; font-family: var(--font); color: var(--text); background: transparent;
-      line-height: 1.35;
+      padding: 4px; font-family: var(--font); color: var(--text); line-height: 1.35;
+      -webkit-font-smoothing: antialiased;
     }
-    .app { max-width: 760px; margin: 0 auto; display: grid; gap: 12px; }
-    .card {
-      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-      padding: 14px;
+    .ec-gauge { display: inline-block; position: relative; max-width: 100%; }
+    .chip-wrap { position: relative; display: inline-block; max-width: 100%; }
+    .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    .muted { color: var(--muted); }
+    .row { display: flex; gap: 8px; align-items: center; }
+
+    /* Chip button */
+    .chip {
+      --chip-color: var(--green);
+      display: inline-flex; align-items: center; gap: 8px; height: 40px; max-width: 100%;
+      padding: 0 12px 0 10px; border-radius: 999px; cursor: pointer;
+      color: var(--text); background: var(--surface);
+      border: 1px solid var(--chip-color);
+      box-shadow: 0 2px 10px rgba(0,0,0,.14), inset 0 1px 0 rgba(255,255,255,.04);
+      font: 600 12px/1 var(--font); white-space: nowrap;
+      transition: transform .16s ease, box-shadow .16s ease, background .16s ease;
     }
-    .header { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-    .title { font-size: 15px; font-weight: 700; letter-spacing: .2px; display:flex; align-items:center; gap:8px; }
-    .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
-    .badge.live { color: #34d399; border-color: rgba(52,211,153,.35); }
-    .muted { color: var(--muted); font-size: 12px; }
-    .gauge-wrap { display: grid; grid-template-columns: minmax(220px, 340px) 1fr; gap: 12px; align-items: center; }
-    @media (max-width: 700px) { .gauge-wrap { grid-template-columns: 1fr; } }
-    .gauge { width: 100%; max-width: 340px; margin: 0 auto; display:block; }
-    .gauge-center { text-align: center; margin-top: -10px; }
-    .big { font-size: 28px; font-weight: 800; font-variant-numeric: tabular-nums; }
-    .zone-label { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px; margin-top: 2px; }
-    .legend { display: grid; gap: 6px; font-size: 12px; color: var(--muted); }
-    .legend-row { display:flex; align-items:center; gap:8px; }
-    .dot { width:10px; height:10px; border-radius: 50%; flex: 0 0 auto; }
+    .chip:hover { transform: translateY(-1px); box-shadow: 0 5px 16px rgba(0,0,0,.2); }
+    .chip:active { transform: translateY(0); }
+    .chip:focus-visible { outline: 2px solid var(--chip-color); outline-offset: 2px; }
+    .chip-icon { width: 24px; height: 14px; color: var(--chip-color); flex: 0 0 auto; overflow: visible; }
+    .chip-label { overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 600; }
+    .chip-caret { color: var(--muted); font-size: 10px; }
+
+    /* Popover */
+    .popover {
+      position: absolute; z-index: 50; top: calc(100% + 8px); right: 0;
+      width: min(760px, calc(100vw - 24px)); max-height: min(76vh, 680px); overflow: auto;
+      padding: 14px; border-radius: 14px;
+      background: var(--surface); border: 1px solid var(--border);
+      box-shadow: 0 16px 48px rgba(0,0,0,.34), 0 2px 10px rgba(0,0,0,.2);
+      text-align: left; white-space: normal;
+    }
+    .popover.above { top: auto; bottom: calc(100% + 8px); }
+
+    .pop-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .pop-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+    .title-main { font-size: 14px; font-weight: 800; letter-spacing: .2px; }
+    .pill {
+      font-size: 10px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+      border: 1px solid var(--border); color: var(--muted); text-transform: lowercase;
+    }
+    .pill.subtle { font-weight: 600; }
+    .icon-btn {
+      display: inline-grid; place-items: center; width: 28px; height: 28px; flex: 0 0 auto;
+      border-radius: 8px; border: 1px solid var(--border); background: var(--surface2);
+      color: var(--muted); font: 700 17px/1 var(--font); cursor: pointer;
+    }
+    .icon-btn:hover { color: var(--text); }
+
+    .gauges { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+    .gauge-card {
+      background: var(--surface2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px; min-width: 0;
+    }
+    .gauge-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+    .gauge-title { font-size: 12px; font-weight: 800; }
+    .gauge-sub { font-size: 10px; color: var(--muted); margin-top: 1px; }
+    .gauge { display: block; width: 100%; max-width: 250px; margin: 0 auto; }
+    .gauge-center { text-align: center; margin-top: -8px; }
+    .gauge-big { font-size: 24px; font-weight: 850; font-variant-numeric: tabular-nums; letter-spacing: -.4px; }
+    .gauge-cap { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+
+    .legend { display: grid; gap: 4px; font-size: 10px; color: var(--muted); margin-top: 6px; }
+    .legend-row { display: flex; align-items: center; gap: 6px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; }
     .dot.ghost { background: transparent; border: 2px solid var(--muted); }
-    .kpis { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 10px; }
-    @media (max-width: 700px) { .kpis { grid-template-columns: repeat(2, minmax(0,1fr)); } }
-    .kpi { background: var(--surface2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; min-width:0; }
-    .kpi-label { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
-    .kpi-value { font-size: 18px; font-weight: 750; font-variant-numeric: tabular-nums; white-space: nowrap; }
-    .kpi-sub { font-size: 10px; color: var(--muted); margin-top: 3px; }
-    .controls { display:flex; flex-wrap:wrap; gap: 10px 14px; align-items: end; }
-    .control { display:grid; gap:4px; font-size: 11px; color: var(--muted); }
-    select, input[type="number"], button {
-      font: inherit; font-size: 12px; color: var(--text); background: var(--surface2);
-      border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
+    .dot.muted-dot { background: #64748b; }
+    .dot.agy-dot { background: var(--green); }
+    .dot.oc-dot { background: var(--teal); }
+
+    .mini-stats, .breakdown {
+      display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 4px; margin-top: 8px;
     }
-    input[type="number"] { width: 120px; }
-    button { cursor: pointer; font-weight: 600; }
-    button:hover { filter: brightness(1.08); }
-    button.primary { background: #1f6feb33; border-color: #388bfd66; }
-    .row { display:flex; gap:8px; align-items:center; }
-    .footer { font-size: 10px; color: var(--muted); display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; }
-    .mono { font-family: var(--mono); }
-    .status { font-size: 11px; color: var(--muted); min-height: 16px; }
+    .breakdown { grid-template-columns: repeat(3, minmax(0,1fr)); }
+    .mini-stats > div, .breakdown > div {
+      display: flex; flex-direction: column; gap: 1px; min-width: 0;
+      background: rgba(127,127,127,.07); border-radius: 6px; padding: 5px 6px;
+    }
+    .k { font-size: 9px; color: var(--muted); text-transform: uppercase; letter-spacing: .35px; }
+    .v { font-size: 11px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .models { margin-top: 8px; }
+    .models-title { font-size: 9px; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; margin-bottom: 3px; }
+    .models-list { display: grid; gap: 3px; font-size: 10px; }
+    .model-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .offload {
+      margin-top: 10px; padding: 10px; border-radius: 10px;
+      background: var(--surface2); border: 1px solid var(--border);
+    }
+    .offload-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 11px; font-weight: 700; }
+    .bar { display: flex; height: 9px; margin: 7px 0 5px; border-radius: 999px; overflow: hidden; background: rgba(127,127,127,.18); }
+    .bar-seg { height: 100%; transition: width .7s cubic-bezier(.22,1,.36,1); }
+    .bar-seg.agy { background: linear-gradient(90deg, #10b981, #34d399); }
+    .bar-seg.oc { background: linear-gradient(90deg, #0ea5e9, #14b8a6); }
+    .offload-legend { display: flex; flex-wrap: wrap; gap: 5px 14px; align-items: center; font-size: 10px; color: var(--muted); }
+    .offload-legend span { display: inline-flex; align-items: center; gap: 5px; }
+
+    .settings {
+      display: grid; grid-template-columns: repeat(5, minmax(0,1fr)); gap: 8px;
+      margin-top: 10px; padding: 10px; border-radius: 10px;
+      background: var(--surface2); border: 1px solid var(--border);
+    }
+    .field { display: grid; gap: 3px; font-size: 9px; color: var(--muted); text-transform: uppercase; letter-spacing: .35px; min-width: 0; }
+    .field.actions { text-transform: none; }
+    select, input[type="number"] {
+      width: 100%; min-width: 0; font: 600 11px/1.2 var(--font); color: var(--text);
+      background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 6px 7px;
+    }
+    select:focus-visible, input:focus-visible { outline: 2px solid #60a5fa55; outline-offset: 1px; }
+    button {
+      font: 700 11px/1 var(--font); color: var(--text); background: var(--surface);
+      border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; cursor: pointer;
+      white-space: nowrap;
+    }
+    button:hover { filter: brightness(1.1); }
+    button.primary { background: rgba(31,111,235,.22); border-color: rgba(56,139,253,.5); }
+
+    .status { min-height: 15px; margin-top: 6px; font-size: 10px; color: var(--muted); }
+    .footnote { margin-top: 2px; font-size: 9.5px; color: var(--muted); }
+
+    @media (max-width: 680px) {
+      .gauges { grid-template-columns: 1fr; }
+      .settings { grid-template-columns: repeat(2, minmax(0,1fr)); }
+      .field.actions { grid-column: 1 / -1; }
+    }
   </style>
 </head>
 <body>
-  <div class="app">
-    <div class="card">
-      <div class="header">
-        <div class="title">EcoLLM Quota Gauge <span id="liveBadge" class="badge live">AO VIVO</span></div>
-        <div id="profileBadge" class="badge">perfil: -</div>
-      </div>
-      <div class="gauge-wrap">
-        <div>
-          <svg class="gauge" viewBox="0 0 220 130" aria-label="Gauge de quota">
-            <defs>
-              <filter id="glow"><feGaussianBlur stdDeviation="1.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-            </defs>
-            <!-- background arc -->
-            <path id="arcBg" d="M 20 110 A 90 90 0 0 1 200 110" fill="none" stroke="rgba(127,127,127,0.2)" stroke-width="14" stroke-linecap="round"/>
-            <!-- used fill arc -->
-            <path id="arcFill" d="M 20 110 A 90 90 0 0 1 200 110" fill="none" stroke="var(--green)" stroke-width="14" stroke-linecap="round" stroke-dasharray="0 999" filter="url(#glow)"/>
-            <!-- without-ecollm ghost marker -->
-            <g id="ghostMarker">
-              <circle id="ghostDot" cx="20" cy="110" r="4.5" fill="none" stroke="var(--muted)" stroke-width="2"/>
-            </g>
-            <!-- needle -->
-            <g id="needle" style="transform-origin:110px 110px; transform: rotate(-90deg); transition: transform 700ms cubic-bezier(.22,1,.36,1);">
-              <line x1="110" y1="110" x2="110" y2="32" stroke="var(--text)" stroke-width="2.5" stroke-linecap="round"/>
-              <circle cx="110" cy="110" r="5" fill="var(--text)"/>
-              <circle cx="110" cy="110" r="2.5" fill="var(--surface)"/>
-            </g>
-            <!-- ticks -->
-            <g fill="var(--muted)" font-size="7" text-anchor="middle" font-family="system-ui,sans-serif">
-              <text x="20" y="125">0%</text>
-              <text x="110" y="18">50%</text>
-              <text x="200" y="125">100%</text>
-            </g>
-          </svg>
-          <div class="gauge-center">
-            <div id="remainingValue" class="big">--%</div>
-            <div id="zoneLabel" class="zone-label muted">quota restante</div>
-          </div>
-        </div>
-        <div class="legend">
-          <div class="legend-row"><span id="dotUsed" class="dot" style="background:var(--green)"></span><span><strong>Com EcoLLM (uso real):</strong> <span id="usedPctLabel" class="mono">--%</span></span></div>
-          <div class="legend-row"><span class="dot ghost"></span><span><strong>Sem EcoLLM (estimado):</strong> <span id="withoutPctLabel" class="mono">--%</span></span></div>
-          <div class="legend-row"><span class="dot" style="background:#64748b"></span><span>Quota diária configurada: <span id="quotaLabel" class="mono">--</span> tokens</span></div>
-          <div class="muted" id="ocStatus" style="margin-top:6px;">OpenCode: --</div>
-          <div class="muted" id="updatedAt">Atualizado: --</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="kpis">
-      <div class="kpi">
-        <div class="kpi-label">Quota restante</div>
-        <div id="kpiRemaining" class="kpi-value">--%</div>
-        <div id="kpiRemainingSub" class="kpi-sub">do orçamento diário</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Economizado hoje</div>
-        <div id="kpiSavedToday" class="kpi-value">--</div>
-        <div id="kpiSavedSplit" class="kpi-sub">terminal + OpenCode</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Autonomia extra</div>
-        <div id="kpiAuto" class="kpi-value">--</div>
-        <div class="kpi-sub">multiplicador real (hoje)</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Total histórico</div>
-        <div id="kpiAllTime" class="kpi-value">--</div>
-        <div id="kpiAllTimeSub" class="kpi-sub">tokens economizados</div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="controls">
-        <label class="control">Perfil
-          <select id="profileSelect">
-            <option value="balanced">balanced</option>
-            <option value="aggressive">aggressive</option>
-            <option value="passthrough">passthrough</option>
-          </select>
-        </label>
-        <label class="control">OpenCode overlay
-          <select id="ocSelect">
-            <option value="true">ligado</option>
-            <option value="false">desligado</option>
-          </select>
-        </label>
-        <label class="control">Quota diária (tokens)
-          <div class="row">
-            <input id="quotaInput" type="number" min="1000" step="1000" />
-            <button id="applyQuotaBtn" class="primary">Aplicar</button>
-          </div>
-        </label>
-        <div class="control" style="margin-left:auto;">
-          <span>&nbsp;</span>
-          <button id="refreshBtn">Atualizar</button>
-        </div>
-      </div>
-      <div id="status" class="status"></div>
-      <div class="footer">
-        <span>Quota estimada local (configurável) vs. tokens economizados em tempo real. Nenhuma chamada de modelo para renderizar/atualizar.</span>
-        <span class="mono" id="runInfo">runs OpenCode hoje: --</span>
-      </div>
-    </div>
-  </div>
+  <div id="root"></div>
   <script>${js}</script>
 </body>
 </html>

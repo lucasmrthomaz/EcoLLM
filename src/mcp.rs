@@ -4,8 +4,29 @@ use crate::opencode::{self, DelegateOptions};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const GAUGE_HTML: &str = include_str!("../ui/dist/gauge.html");
+
+static OC_STATS_CACHE: OnceLock<Mutex<Option<(Instant, opencode::OpenCodeTodayStats)>>> =
+    OnceLock::new();
+
+fn get_cached_opencode_stats(cfg: &crate::config::Config) -> opencode::OpenCodeTodayStats {
+    let cache = OC_STATS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, stats)) = guard.as_ref() {
+            if at.elapsed() < Duration::from_secs(15) {
+                return stats.clone();
+            }
+        }
+    }
+    let fresh = opencode::fetch_today_stats(cfg);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
 
 pub fn run_mcp_server() -> i32 {
     let stdin = io::stdin();
@@ -151,15 +172,7 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
                     "name": "ecollm_gauge",
                     "description": "Show the EcoLLM Quota Gauge (Antigravity quota vs. token savings speedometer). Returns a real-time snapshot.",
                     "inputSchema": { "type": "object", "properties": {} },
-                    "_meta": {
-                        "ui": { "resourceUri": "ui://ecollm/gauge.html" },
-                        "com.google.antigravity/ui": {
-                            "entrypoints": [
-                                { "type": "aux_pane", "title": "EcoLLM Gauge" },
-                                { "type": "global", "title": "EcoLLM Gauge" }
-                            ]
-                        }
-                    }
+                    "_meta": { "ui": { "resourceUri": "ui://ecollm/gauge.html" } }
                 },
                 {
                     "name": "ecollm_gauge_data",
@@ -169,7 +182,8 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
                         "properties": {
                             "set_profile": { "type": "string", "enum": ["balanced", "aggressive", "passthrough"] },
                             "set_opencode_enabled": { "type": "boolean" },
-                            "set_daily_quota_tokens": { "type": "integer" }
+                            "set_daily_quota_tokens": { "type": "integer" },
+                            "set_opencode_daily_quota_tokens": { "type": "integer" }
                         }
                     },
                     "_meta": { "ui": { "visibility": ["app"] } }
@@ -194,22 +208,30 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
     })
 }
 
-fn build_gauge_snapshot_value(cfg: &crate::config::Config) -> (Value, String) {
+fn build_gauge_json(cfg: &crate::config::Config) -> (Value, String) {
     let data_dir = resolve_data_dir();
     let entries = metrics::read_metrics(&data_dir);
     let summary = metrics::compute_stats(&entries, None);
     let oc = opencode::detect_opencode(cfg);
-    let (installed, version) = match oc {
-        Some(det) => (true, det.version),
+    let (installed, version) = match &oc {
+        Some(det) => (true, det.version.clone()),
         None => (false, None),
     };
-    let snapshot = metrics::build_gauge_snapshot(cfg, &summary, installed, version);
+    let oc_stats = if installed {
+        get_cached_opencode_stats(cfg)
+    } else {
+        opencode::OpenCodeTodayStats::default()
+    };
+    let snapshot = metrics::build_gauge_snapshot(cfg, &summary, installed, version, &oc_stats);
     let concise = format!(
-        "EcoLLM Gauge: {}% restante ({}). Hoje: usados {} / quota {}, economizados {} (terminal {} + OpenCode {}), autonomia {:.2}x. Perfil: {}.",
-        (snapshot.remaining_percent * 10.0).round() / 10.0,
-        snapshot.zone,
+        "EcoLLM Gauge: Antigravity {}/{} usados ({}% restante, {}); OpenCode {} tok ativos ({}% offload, {}). Economizado hoje {} (terminal {} + OpenCode {}); autonomia {:.2}x. Perfil: {}.",
         snapshot.today_antigravity_used_tokens,
         snapshot.daily_quota_tokens,
+        (snapshot.remaining_percent * 10.0).round() / 10.0,
+        snapshot.zone,
+        snapshot.opencode_stats.total_active_tokens,
+        (snapshot.opencode_offload_percent * 10.0).round() / 10.0,
+        snapshot.opencode_zone,
         snapshot.today_saved_tokens,
         snapshot.today_terminal_saved_tokens,
         snapshot.today_opencode_saved_tokens,
@@ -337,7 +359,7 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
         "ecollm_gauge" => {
             let data_dir = resolve_data_dir();
             let cfg = load_config(&data_dir);
-            let (snapshot, concise) = build_gauge_snapshot_value(&cfg);
+            let (snapshot, concise) = build_gauge_json(&cfg);
             Ok(json!({
                 "content": [{ "type": "text", "text": concise }],
                 "structuredContent": snapshot
@@ -368,6 +390,13 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
                 cfg.daily_quota_tokens = (v as usize).max(1);
                 modified = true;
             }
+            if let Some(v) = args
+                .get("set_opencode_daily_quota_tokens")
+                .and_then(|v| v.as_u64())
+            {
+                cfg.opencode_daily_quota_tokens = v as usize;
+                modified = true;
+            }
 
             if modified {
                 if let Err(e) = save_config(&data_dir, &cfg) {
@@ -378,7 +407,7 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
                 }
             }
 
-            let (snapshot, _concise) = build_gauge_snapshot_value(&cfg);
+            let (snapshot, _concise) = build_gauge_json(&cfg);
             Ok(json!({
                 "content": [{ "type": "text", "text": "ok" }],
                 "structuredContent": snapshot
@@ -410,9 +439,7 @@ mod tests {
 
         let gauge = tools.iter().find(|t| t["name"] == "ecollm_gauge").expect("gauge tool");
         assert_eq!(gauge["_meta"]["ui"]["resourceUri"], "ui://ecollm/gauge.html");
-        let eps = gauge["_meta"]["com.google.antigravity/ui"]["entrypoints"].as_array().unwrap();
-        assert!(eps.iter().any(|e| e["type"] == "aux_pane" && e["title"] == "EcoLLM Gauge"));
-        assert!(eps.iter().any(|e| e["type"] == "global" && e["title"] == "EcoLLM Gauge"));
+        assert!(gauge["_meta"].get("com.google.antigravity/ui").is_none());
 
         let gauge_data = tools.iter().find(|t| t["name"] == "ecollm_gauge_data").expect("gauge data tool");
         assert_eq!(gauge_data["_meta"]["ui"]["visibility"][0], "app");
@@ -467,18 +494,20 @@ mod tests {
         assert!(gauge["result"]["content"][0]["text"].as_str().unwrap().contains("EcoLLM Gauge"));
 
         let upd = handle_jsonrpc_line(
-            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"ecollm_gauge_data","arguments":{"set_profile":"aggressive","set_opencode_enabled":true,"set_daily_quota_tokens":654321}}}"#,
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"ecollm_gauge_data","arguments":{"set_profile":"aggressive","set_opencode_enabled":true,"set_daily_quota_tokens":654321,"set_opencode_daily_quota_tokens":88888}}}"#,
         )
         .expect("ecollm_gauge_data");
         assert_eq!(upd["result"]["content"][0]["text"], "ok");
         let snap2 = &upd["result"]["structuredContent"];
         assert_eq!(snap2["daily_quota_tokens"], 654321);
+        assert_eq!(snap2["opencode_daily_quota_tokens"], 88888);
         assert_eq!(snap2["profile"], "aggressive");
         assert_eq!(snap2["opencode_enabled"], true);
 
         // confirm persisted
         let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(tmp.join("config.json")).unwrap()).unwrap();
         assert_eq!(saved["daily_quota_tokens"], 654321);
+        assert_eq!(saved["opencode_daily_quota_tokens"], 88888);
         assert_eq!(saved["profile"], "aggressive");
         assert_eq!(saved["opencode"]["enabled"], true);
 

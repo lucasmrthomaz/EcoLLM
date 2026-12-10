@@ -69,6 +69,34 @@ pub struct DelegateResult {
     pub summary_tokens: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OpenCodeModelUsage {
+    pub id: String,
+    pub provider_id: String,
+    pub steps: usize,
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+    pub reasoning_tokens: usize,
+    pub cache_read_tokens: usize,
+    pub cost: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OpenCodeTodayStats {
+    pub available: bool,
+    pub sessions: usize,
+    pub prompts: usize,
+    pub steps: usize,
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+    pub reasoning_tokens: usize,
+    pub cache_read_tokens: usize,
+    pub cache_write_tokens: usize,
+    pub total_active_tokens: usize,
+    pub cost: f64,
+    pub models: Vec<OpenCodeModelUsage>,
+}
+
 fn sessions_path(data_dir: &Path) -> PathBuf {
     data_dir.join("opencode_sessions.json")
 }
@@ -760,6 +788,102 @@ pub fn format_delegate_report(res: &DelegateResult) -> String {
     out
 }
 
+fn as_usize(v: &Value, key: &str) -> usize {
+    v.get(key).and_then(|x| x.as_u64()).unwrap_or(0) as usize
+}
+fn as_f64(v: &Value, key: &str) -> f64 {
+    v.get(key).and_then(|x| x.as_f64()).unwrap_or(0.0)
+}
+
+pub fn parse_opencode_stats_json(raw: &str) -> OpenCodeTodayStats {
+    let mut out = OpenCodeTodayStats::default();
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return out;
+    };
+
+    let totals = val.get("totals").unwrap_or(&val);
+    out.sessions = as_usize(totals, "sessions");
+    out.prompts = as_usize(totals, "prompts");
+    out.steps = as_usize(totals, "steps");
+    out.input_tokens = as_usize(totals, "inputTokens").saturating_add(as_usize(totals, "input_tokens"));
+    out.output_tokens = as_usize(totals, "outputTokens").saturating_add(as_usize(totals, "output_tokens"));
+    out.reasoning_tokens = as_usize(totals, "reasoningTokens").saturating_add(as_usize(totals, "reasoning_tokens"));
+    out.cache_read_tokens = as_usize(totals, "cacheReadTokens")
+        .saturating_add(as_usize(totals, "cache_read_tokens"))
+        .saturating_add(as_usize(totals, "cacheRead"));
+    out.cache_write_tokens = as_usize(totals, "cacheWriteTokens")
+        .saturating_add(as_usize(totals, "cache_write_tokens"))
+        .saturating_add(as_usize(totals, "cacheWrite"));
+    out.cost = if totals.get("cost").is_some() { as_f64(totals, "cost") } else { as_f64(&val, "cost") };
+
+    if let Some(models) = val.get("models").and_then(|m| m.as_array()) {
+        for m in models {
+            let usage = OpenCodeModelUsage {
+                id: m.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                provider_id: m.get("providerID")
+                    .or_else(|| m.get("providerId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                steps: as_usize(m, "steps"),
+                input_tokens: as_usize(m, "inputTokens").saturating_add(as_usize(m, "input_tokens")),
+                output_tokens: as_usize(m, "outputTokens").saturating_add(as_usize(m, "output_tokens")),
+                reasoning_tokens: as_usize(m, "reasoningTokens").saturating_add(as_usize(m, "reasoning_tokens")),
+                cache_read_tokens: as_usize(m, "cacheReadTokens")
+                    .saturating_add(as_usize(m, "cache_read_tokens")),
+                cost: as_f64(m, "cost"),
+            };
+            // If totals were missing/zero, accumulate from models.
+            if out.input_tokens == 0 && out.output_tokens == 0 && out.reasoning_tokens == 0 {
+                out.input_tokens += usage.input_tokens;
+                out.output_tokens += usage.output_tokens;
+                out.reasoning_tokens += usage.reasoning_tokens;
+                out.cache_read_tokens += usage.cache_read_tokens;
+                out.cost += usage.cost;
+            }
+            out.steps = out.steps.max(usage.steps + out.steps.saturating_sub(usage.steps)); // keep totals if present
+            out.models.push(usage);
+        }
+        if totals.get("steps").is_none() {
+            out.steps = out.models.iter().map(|m| m.steps).sum();
+        }
+    }
+
+    out.total_active_tokens = out
+        .input_tokens
+        .saturating_add(out.output_tokens)
+        .saturating_add(out.reasoning_tokens);
+    out.available = true;
+    out
+}
+
+pub fn fetch_today_stats(cfg: &Config) -> OpenCodeTodayStats {
+    let Some(detected) = detect_opencode(cfg) else {
+        return OpenCodeTodayStats::default();
+    };
+    let args = vec![
+        "stats".to_string(),
+        "--days".to_string(),
+        "0".to_string(),
+        "--cost".to_string(),
+        "--models".to_string(),
+        "--json".to_string(),
+    ];
+    let output = build_opencode_command(&detected.path, &args).output();
+    let Ok(out) = output else {
+        return OpenCodeTodayStats::default();
+    };
+    if !out.status.success() {
+        return OpenCodeTodayStats::default();
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return OpenCodeTodayStats::default();
+    }
+    parse_opencode_stats_json(trimmed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,5 +974,61 @@ mod tests {
             Some("ses_xyz")
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_opencode_stats_json() {
+        let raw = r#"{
+  "totals": {
+    "sessions": 3,
+    "prompts": 12,
+    "steps": 44,
+    "inputTokens": 120000,
+    "outputTokens": 45000,
+    "reasoningTokens": 8000,
+    "cacheReadTokens": 30000,
+    "cacheWriteTokens": 5000,
+    "cost": 1.2345
+  },
+  "models": [
+    {
+      "id": "claude-sonnet-4",
+      "providerID": "anthropic",
+      "steps": 30,
+      "inputTokens": 100000,
+      "outputTokens": 35000,
+      "reasoningTokens": 5000,
+      "cacheReadTokens": 20000,
+      "cost": 0.9
+    },
+    {
+      "id": "gpt-5-mini",
+      "providerID": "openai",
+      "steps": 14,
+      "inputTokens": 20000,
+      "outputTokens": 10000,
+      "reasoningTokens": 3000,
+      "cacheReadTokens": 10000,
+      "cost": 0.3345
+    }
+  ]
+}"#;
+
+        let stats = parse_opencode_stats_json(raw);
+        assert!(stats.available);
+        assert_eq!(stats.sessions, 3);
+        assert_eq!(stats.prompts, 12);
+        assert_eq!(stats.steps, 44);
+        assert_eq!(stats.input_tokens, 120000);
+        assert_eq!(stats.output_tokens, 45000);
+        assert_eq!(stats.reasoning_tokens, 8000);
+        assert_eq!(stats.cache_read_tokens, 30000);
+        assert_eq!(stats.cache_write_tokens, 5000);
+        assert_eq!(stats.total_active_tokens, 173000);
+        assert!((stats.cost - 1.2345).abs() < 0.0001);
+        assert_eq!(stats.models.len(), 2);
+        assert_eq!(stats.models[0].id, "claude-sonnet-4");
+        assert_eq!(stats.models[0].provider_id, "anthropic");
+        assert_eq!(stats.models[1].output_tokens, 10000);
     }
 }

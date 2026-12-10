@@ -364,7 +364,10 @@ pub(crate) fn handle_pre_invocation_payload(
 
     // Quota fuel indicator (local estimate, 0 model tokens)
     let daily_quota = cfg.daily_quota_tokens.max(1);
-    let used_pct = (stats.today_compressed_tokens as f64 / daily_quota as f64) * 100.0;
+    let used_tokens = stats
+        .today_compressed_tokens
+        .max(metrics::scan_antigravity_transcripts_today().1);
+    let used_pct = (used_tokens as f64 / daily_quota as f64) * 100.0;
     let remaining_pct = (100.0 - used_pct).max(0.0);
     let fuel_emoji = if remaining_pct > 45.0 {
         "🟢"
@@ -377,7 +380,7 @@ pub(crate) fn handle_pre_invocation_payload(
         "EcoLLM Quota {} {:.0}% restante (~{}k/{}k usados hoje)",
         fuel_emoji,
         remaining_pct,
-        stats.today_compressed_tokens / 1000,
+        used_tokens / 1000,
         daily_quota / 1000
     );
 
