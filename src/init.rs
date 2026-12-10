@@ -12,6 +12,7 @@ const LOGO_SVG: &str = include_str!("../plugin/assets/logo.svg");
 const RULES_AGENTS_MD: &str = include_str!("../plugin/rules/AGENTS.md");
 const SKILL_ECOLLM_MD: &str = include_str!("../plugin/skills/ecollm/SKILL.md");
 const SKILL_AUTO_CAPTURE_MD: &str = include_str!("../plugin/skills/auto-capture/SKILL.md");
+const IDE_VSIX: &[u8] = include_bytes!("../ide-extension/ecollm-statusbar.vsix");
 
 pub fn resolve_plugin_dir() -> Option<PathBuf> {
     if let Ok(custom) = env::var("ECOLLM_PLUGIN_DIR") {
@@ -114,18 +115,21 @@ pub fn install_bundle_to(
     let skill_ecollm_dir = plugin_dir.join("skills").join("ecollm");
     let skill_auto_capture_dir = plugin_dir.join("skills").join("auto-capture");
     let bin_dir = plugin_dir.join("bin");
+    let ide_dir = plugin_dir.join("ide");
 
     fs::create_dir_all(&assets_dir)?;
     fs::create_dir_all(&rules_dir)?;
     fs::create_dir_all(&skill_ecollm_dir)?;
     fs::create_dir_all(&skill_auto_capture_dir)?;
     fs::create_dir_all(&bin_dir)?;
+    fs::create_dir_all(&ide_dir)?;
 
     fs::write(plugin_dir.join("plugin.json"), PLUGIN_JSON)?;
     fs::write(assets_dir.join("logo.svg"), LOGO_SVG)?;
     fs::write(rules_dir.join("AGENTS.md"), RULES_AGENTS_MD)?;
     fs::write(skill_ecollm_dir.join("SKILL.md"), SKILL_ECOLLM_MD)?;
     fs::write(skill_auto_capture_dir.join("SKILL.md"), SKILL_AUTO_CAPTURE_MD)?;
+    fs::write(ide_dir.join("ecollm-statusbar.vsix"), IDE_VSIX)?;
     fs::write(
         plugin_dir.join("hooks.json"),
         generate_hooks_json(cfg!(windows)),
@@ -241,6 +245,113 @@ fn ensure_bin_in_path(bin_dir: &Path) -> io::Result<bool> {
     }
 }
 
+fn find_on_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Locates the Antigravity IDE CLI without hardcoding usernames or machine paths.
+fn resolve_ide_cli() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(found) = find_on_path(&[
+            "antigravity-ide.cmd",
+            "antigravity-ide.exe",
+            "antigravity-ide.bat",
+            "antigravity-ide",
+        ]) {
+            return Some(found);
+        }
+        if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed)
+                    .join("Programs")
+                    .join("Antigravity IDE")
+                    .join("bin")
+                    .join("antigravity-ide.cmd");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_bin = PathBuf::from(
+            "/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide",
+        );
+        if app_bin.is_file() {
+            return Some(app_bin);
+        }
+        find_on_path(&["antigravity-ide"])
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        find_on_path(&["antigravity-ide"])
+    }
+}
+
+/// Installs the bundled EcoLLM Status Bar VSIX into Antigravity IDE / VS Code.
+fn install_ide_extension(plugin_dir: &Path) -> Result<String, String> {
+    let cli = resolve_ide_cli().ok_or_else(|| "antigravity-ide CLI not found".to_string())?;
+    let vsix = plugin_dir.join("ide").join("ecollm-statusbar.vsix");
+    if !vsix.is_file() {
+        return Err(format!("bundled VSIX not found at {}", vsix.display()));
+    }
+
+    let is_script = cfg!(windows) && {
+        let ext = cli
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        ext == "cmd" || ext == "bat"
+    };
+
+    let output = if is_script {
+        Command::new("cmd.exe")
+            .arg("/C")
+            .arg(&cli)
+            .arg("--install-extension")
+            .arg(&vsix)
+            .arg("--force")
+            .output()
+    } else {
+        Command::new(&cli)
+            .arg("--install-extension")
+            .arg(&vsix)
+            .arg("--force")
+            .output()
+    };
+
+    match output {
+        Ok(out) if out.status.success() => Ok("installed".to_string()),
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let detail = format!("{} {}", stdout.trim(), stderr.trim()).trim().to_string();
+            if detail.is_empty() {
+                Err(format!("antigravity-ide exited with {:?}", out.status.code()))
+            } else {
+                Err(detail)
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub fn run_init(profile: Option<Profile>, no_path: bool, uninstall: bool) -> i32 {
     let Some(plugin_dir) = resolve_plugin_dir() else {
         eprintln!("ecollm: could not resolve user home directory for plugin installation");
@@ -277,6 +388,12 @@ pub fn run_init(profile: Option<Profile>, no_path: bool, uninstall: bool) -> i32
             Ok(false) => println!("{} is already in User PATH.", bin_dir.display()),
             Err(e) => eprintln!("ecollm: warning: failed to update PATH: {e}"),
         }
+    }
+
+    // Best effort: the IDE extension must never fail the main installation.
+    match install_ide_extension(&plugin_dir) {
+        Ok(_) => println!("IDE status bar extension: installed"),
+        Err(e) => println!("IDE status bar extension: skipped ({e})"),
     }
 
     let cfg = load_config(&data_dir);
@@ -319,6 +436,9 @@ mod tests {
             .join("auto-capture")
             .join("SKILL.md")
             .exists());
+        let ide_vsix = plugin_dir.join("ide").join("ecollm-statusbar.vsix");
+        assert!(ide_vsix.exists());
+        assert!(fs::metadata(&ide_vsix).map(|m| m.len() > 0).unwrap_or(false));
         assert!(data_dir.join("config.json").exists());
 
         let hooks_raw = fs::read_to_string(plugin_dir.join("hooks.json")).unwrap();

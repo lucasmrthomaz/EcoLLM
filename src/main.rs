@@ -121,6 +121,27 @@ enum Commands {
         #[command(subcommand)]
         action: OpenCodeAction,
     },
+    /// Show the EcoLLM quota gauge snapshot or adjust daily quotas
+    Gauge {
+        #[command(subcommand)]
+        action: Option<GaugeAction>,
+        /// Output the gauge snapshot as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GaugeAction {
+    /// Set daily token quotas (oc-quota 0 = Free / no fixed cap)
+    Set {
+        /// Antigravity daily quota in tokens
+        #[arg(long)]
+        agy_quota: Option<usize>,
+        /// OpenCode daily quota in tokens (0 = Free)
+        #[arg(long)]
+        oc_quota: Option<usize>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -490,6 +511,44 @@ fn main() {
                             1
                         }
                     }
+                }
+            }
+        }
+        Commands::Gauge { action, json } => {
+            let data_dir = resolve_data_dir();
+            match action {
+                Some(GaugeAction::Set { agy_quota, oc_quota }) => {
+                    let mut cfg = load_config(&data_dir);
+                    if let Some(q) = agy_quota {
+                        cfg.daily_quota_tokens = q.max(1);
+                    }
+                    if let Some(q) = oc_quota {
+                        cfg.opencode_daily_quota_tokens = q;
+                    }
+                    if let Err(e) = save_config(&data_dir, &cfg) {
+                        eprintln!("ecollm: failed to save config: {e}");
+                        return;
+                    }
+                    let (snapshot, _concise) = mcp::build_gauge_json();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&snapshot)
+                            .unwrap_or_else(|_| "{}".to_string())
+                    );
+                    0
+                }
+                None => {
+                    let (snapshot, concise) = mcp::build_gauge_json();
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&snapshot)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        println!("{concise}");
+                    }
+                    0
                 }
             }
         }

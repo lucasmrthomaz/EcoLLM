@@ -208,7 +208,31 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
     })
 }
 
-fn build_gauge_json(cfg: &crate::config::Config) -> (Value, String) {
+pub(crate) fn format_gauge_summary(snapshot: &crate::metrics::GaugeSnapshot) -> String {
+    format!(
+        "EcoLLM Gauge: Antigravity {}/{} usados ({}% restante, {}); OpenCode {} tok ativos ({}% offload, {}). Economizado hoje {} (terminal {} + OpenCode {}); autonomia {:.2}x. Perfil: {}.",
+        snapshot.today_antigravity_used_tokens,
+        snapshot.daily_quota_tokens,
+        (snapshot.remaining_percent * 10.0).round() / 10.0,
+        snapshot.zone,
+        snapshot.opencode_stats.total_active_tokens,
+        (snapshot.opencode_offload_percent * 10.0).round() / 10.0,
+        snapshot.opencode_zone,
+        snapshot.today_saved_tokens,
+        snapshot.today_terminal_saved_tokens,
+        snapshot.today_opencode_saved_tokens,
+        snapshot.autonomy_multiplier,
+        snapshot.profile
+    )
+}
+
+pub(crate) fn build_gauge_json() -> (Value, String) {
+    let data_dir = resolve_data_dir();
+    let cfg = load_config(&data_dir);
+    build_gauge_json_with_config(&cfg)
+}
+
+fn build_gauge_json_with_config(cfg: &crate::config::Config) -> (Value, String) {
     let data_dir = resolve_data_dir();
     let entries = metrics::read_metrics(&data_dir);
     let summary = metrics::compute_stats(&entries, None);
@@ -223,21 +247,7 @@ fn build_gauge_json(cfg: &crate::config::Config) -> (Value, String) {
         opencode::OpenCodeTodayStats::default()
     };
     let snapshot = metrics::build_gauge_snapshot(cfg, &summary, installed, version, &oc_stats);
-    let concise = format!(
-        "EcoLLM Gauge: Antigravity {}/{} usados ({}% restante, {}); OpenCode {} tok ativos ({}% offload, {}). Economizado hoje {} (terminal {} + OpenCode {}); autonomia {:.2}x. Perfil: {}.",
-        snapshot.today_antigravity_used_tokens,
-        snapshot.daily_quota_tokens,
-        (snapshot.remaining_percent * 10.0).round() / 10.0,
-        snapshot.zone,
-        snapshot.opencode_stats.total_active_tokens,
-        (snapshot.opencode_offload_percent * 10.0).round() / 10.0,
-        snapshot.opencode_zone,
-        snapshot.today_saved_tokens,
-        snapshot.today_terminal_saved_tokens,
-        snapshot.today_opencode_saved_tokens,
-        snapshot.autonomy_multiplier,
-        snapshot.profile
-    );
+    let concise = format_gauge_summary(&snapshot);
     let val = serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}));
     (val, concise)
 }
@@ -359,7 +369,7 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
         "ecollm_gauge" => {
             let data_dir = resolve_data_dir();
             let cfg = load_config(&data_dir);
-            let (snapshot, concise) = build_gauge_json(&cfg);
+            let (snapshot, concise) = build_gauge_json_with_config(&cfg);
             Ok(json!({
                 "content": [{ "type": "text", "text": concise }],
                 "structuredContent": snapshot
@@ -407,7 +417,7 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
                 }
             }
 
-            let (snapshot, _concise) = build_gauge_json(&cfg);
+            let (snapshot, _concise) = build_gauge_json_with_config(&cfg);
             Ok(json!({
                 "content": [{ "type": "text", "text": "ok" }],
                 "structuredContent": snapshot

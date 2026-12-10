@@ -1,0 +1,63 @@
+{
+  "name": "ecollm-statusbar",
+  "displayName": "EcoLLM Status Bar",
+  "description": "EcoLLM Gauge in the VS Code / Antigravity status bar: Antigravity vs OpenCode token usage, savings, and quick actions.",
+  "publisher": "ecollm",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lucasmrthomaz/EcoLLM"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "ecollm.gauge.menu",
+        "title": "EcoLLM: Gauge Menu"
+      },
+      {
+        "command": "ecollm.gauge.refresh",
+        "title": "EcoLLM: Refresh Gauge"
+      },
+      {
+        "command": "ecollm.gauge.openPanel",
+        "title": "EcoLLM: Open Gauge Panel"
+      }
+    ],
+    "configuration": {
+      "title": "EcoLLM Status Bar",
+      "properties": {
+        "ecollm.gauge.refreshIntervalSeconds": {
+          "type": "number",
+          "default": 15,
+          "minimum": 5,
+          "description": "How often (seconds) to poll `ecollm gauge --json`."
+        },
+        "ecollm.gauge.binaryPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the ecollm binary. Leave empty to auto-detect (~/.gemini/config/plugins/ecollm/bin/ecollm) or fall back to PATH."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --outfile=dist/extension.js --minify",
+    "package": "npx --yes @vscode/vsce package --no-dependencies -o ecollm-statusbar.vsix"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.90.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

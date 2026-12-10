@@ -9,6 +9,10 @@
 # UI build deps (dist is tracked)
 ui/node_modules/
 
+# IDE extension build artifacts (ide-extension/ecollm-statusbar.vsix is tracked)
+ide-extension/node_modules/
+ide-extension/dist/
+
 # OS / Editor
 .DS_Store
 Thumbs.db
