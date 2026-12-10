@@ -1,5 +1,6 @@
 use crate::config::{config_path, load_config, resolve_data_dir, save_config, Config, Profile};
 use crate::doctor;
+use crate::opencode;
 use std::env;
 use std::fs;
 use std::io;
@@ -46,7 +47,7 @@ pub fn generate_hooks_json(windows: bool) -> String {
   "ecollm-compressor": {{
     "PreToolUse": [
       {{
-        "matcher": "run_command",
+        "matcher": "run_command|write_file|edit_file",
         "hooks": [
           {{
             "type": "command",
@@ -276,6 +277,11 @@ pub fn run_init(profile: Option<Profile>, no_path: bool, uninstall: bool) -> i32
             Ok(false) => println!("{} is already in User PATH.", bin_dir.display()),
             Err(e) => eprintln!("ecollm: warning: failed to update PATH: {e}"),
         }
+    }
+
+    let cfg = load_config(&data_dir);
+    if cfg.opencode.enabled && opencode::has_opencode_binary(&cfg) {
+        let _ = opencode::start_service_if_v2(&cfg);
     }
 
     println!();

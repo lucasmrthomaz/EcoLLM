@@ -113,7 +113,9 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
                             "binary_path": { "type": "string" },
                             "auto_approve": { "type": "boolean" },
                             "continue_session": { "type": "boolean" },
-                            "archived": { "type": "boolean" }
+                            "archived": { "type": "boolean" },
+                            "enforce_delegation": { "type": "boolean" },
+                            "direct_edit_limit": { "type": "integer" }
                         }
                     }
                 }
@@ -231,6 +233,12 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
             }
             if let Some(v) = args.get("archived").and_then(|v| v.as_bool()) {
                 cfg.opencode.archived = v;
+            }
+            if let Some(v) = args.get("enforce_delegation").and_then(|v| v.as_bool()) {
+                cfg.opencode.enforce_delegation = v;
+            }
+            if let Some(v) = args.get("direct_edit_limit").and_then(|v| v.as_u64()) {
+                cfg.opencode.direct_edit_limit = v as usize;
             }
 
             if let Err(e) = save_config(&data_dir, &cfg) {

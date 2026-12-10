@@ -152,6 +152,10 @@ enum OpenCodeAction {
         continue_session: Option<bool>,
         #[arg(long)]
         archived: Option<bool>,
+        #[arg(long)]
+        enforce_delegation: Option<bool>,
+        #[arg(long)]
+        direct_edit_limit: Option<usize>,
     },
     /// Manage the native OpenCode v2 background service
     Service {
@@ -400,6 +404,8 @@ fn main() {
                     auto_approve,
                     continue_session,
                     archived,
+                    enforce_delegation,
+                    direct_edit_limit,
                 } => {
                     let mut cfg = load_config(&data_dir);
                     if let Some(m) = model {
@@ -425,6 +431,12 @@ fn main() {
                     }
                     if let Some(ar) = archived {
                         cfg.opencode.archived = ar;
+                    }
+                    if let Some(ed) = enforce_delegation {
+                        cfg.opencode.enforce_delegation = ed;
+                    }
+                    if let Some(lim) = direct_edit_limit {
+                        cfg.opencode.direct_edit_limit = lim;
                     }
                     if let Err(e) = save_config(&data_dir, &cfg) {
                         eprintln!("ecollm: failed to save config: {e}");

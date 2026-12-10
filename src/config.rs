@@ -38,6 +38,8 @@ pub struct OpenCodeConfig {
     pub auto_approve: bool,
     pub continue_session: bool,
     pub archived: bool,
+    pub enforce_delegation: bool,
+    pub direct_edit_limit: usize,
     pub max_summary_chars: usize,
 }
 
@@ -53,7 +55,9 @@ impl Default for OpenCodeConfig {
             agent: None,
             auto_approve: true,
             continue_session: true,
-            archived: true,
+            archived: false,
+            enforce_delegation: true,
+            direct_edit_limit: 2,
             max_summary_chars: 3_500,
         }
     }

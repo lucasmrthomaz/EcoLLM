@@ -285,6 +285,36 @@ pub fn detect_opencode(cfg: &Config) -> Option<DetectedOpenCode> {
     detected.into_iter().next()
 }
 
+/// Fast zero-spawn check for whether an OpenCode binary exists on this machine.
+/// Safe to call inside synchronous PreToolUse / PreInvocation hooks (<5ms).
+pub fn has_opencode_binary(cfg: &Config) -> bool {
+    if let Some(ref custom) = cfg.opencode.binary_path {
+        if Path::new(custom.trim()).is_file() {
+            return true;
+        }
+    }
+    !collect_candidate_binaries().is_empty()
+}
+
+/// Best-effort start of the native OpenCode v2 background service if not already running.
+pub fn start_service_if_v2(cfg: &Config) -> bool {
+    let Some(detected) = detect_opencode(cfg) else {
+        return false;
+    };
+    let major = detected.semver.map(|v| v.0).unwrap_or(0);
+    if major < 2 {
+        return false;
+    }
+    if probe_service_status(&detected.path) {
+        return true;
+    }
+    let args = vec!["service".to_string(), "start".to_string()];
+    let Ok(out) = build_opencode_command(&detected.path, &args).output() else {
+        return false;
+    };
+    out.status.success() || probe_service_status(&detected.path)
+}
+
 pub fn parse_host_port(server_url: &str) -> Option<(String, u16)> {
     let without_scheme = server_url
         .trim()
@@ -758,7 +788,7 @@ mod tests {
             continue_session: Some(true),
             new_session: false,
             worktree: Some("feat-x".to_string()),
-            archived: None,
+            archived: Some(true),
             fork: true,
             files: vec!["src/main.rs".to_string()],
         };
