@@ -4,6 +4,7 @@ mod doctor;
 mod exec;
 mod filters;
 mod hooks;
+mod init;
 mod metrics;
 mod tokens;
 
@@ -64,6 +65,18 @@ enum Commands {
     },
     /// Verify EcoLLM configuration, plugin files, and hook health
     Doctor,
+    /// Install or update the EcoLLM Antigravity plugin, config, and PATH
+    Init {
+        /// Initial or updated compression profile
+        #[arg(long, value_enum)]
+        profile: Option<Profile>,
+        /// Skip adding EcoLLM bin directory to User PATH
+        #[arg(long)]
+        no_path: bool,
+        /// Remove the installed EcoLLM plugin bundle
+        #[arg(long)]
+        uninstall: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -161,6 +174,11 @@ fn main() {
             0
         }
         Commands::Doctor => doctor::run_doctor(),
+        Commands::Init {
+            profile,
+            no_path,
+            uninstall,
+        } => init::run_init(profile, no_path, uninstall),
     };
     process::exit(code);
 }

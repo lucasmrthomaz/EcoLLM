@@ -33,13 +33,19 @@ pub fn run_doctor() -> i32 {
         let hooks_ok = plugin_dir.join("hooks.json").exists();
         let rules_ok = plugin_dir.join("rules").join("AGENTS.md").exists();
         let skill_ok = plugin_dir.join("skills").join("ecollm").join("SKILL.md").exists();
+        let auto_capture_ok = plugin_dir
+            .join("skills")
+            .join("auto-capture")
+            .join("SKILL.md")
+            .exists();
         println!(
-            "Plugin bundle : {} (manifest={}, hooks={}, rules={}, skill={})",
+            "Plugin bundle : {} (manifest={}, hooks={}, rules={}, skill={}, auto_capture={})",
             plugin_dir.display(),
             manifest_ok,
             hooks_ok,
             rules_ok,
-            skill_ok
+            skill_ok,
+            auto_capture_ok
         );
     }
 
