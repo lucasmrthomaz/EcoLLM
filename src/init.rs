@@ -136,8 +136,16 @@ pub fn install_bundle_to(
 
     let exe_name = if cfg!(windows) { "ecollm.exe" } else { "ecollm" };
     let target_exe = bin_dir.join(exe_name);
-    let old_exe = bin_dir.join(format!("{exe_name}.old"));
-    let _ = fs::remove_file(&old_exe);
+    // Best-effort cleanup of any stale .old* binaries from prior upgrades
+    if let Ok(entries) = fs::read_dir(&bin_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with(&format!("{exe_name}.old")) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
 
     if copy_self_exe {
         if let Ok(current_exe) = env::current_exe() {
@@ -147,10 +155,10 @@ pub fn install_bundle_to(
             };
             if !same_file {
                 if fs::copy(&current_exe, &target_exe).is_err() && target_exe.exists() {
-                    // On Windows, an active ecollm.exe (e.g. running the PreToolUse hook)
-                    // cannot be overwritten in-place, but can be renamed aside first.
-                    let _ = fs::remove_file(&old_exe);
-                    fs::rename(&target_exe, &old_exe)?;
+                    // On Windows, an active ecollm.exe (MCP server / PreToolUse hook)
+                    // cannot be overwritten in-place, but can be renamed to a unique .old.<pid> name.
+                    let unique_old = bin_dir.join(format!("{exe_name}.old.{}", std::process::id()));
+                    fs::rename(&target_exe, &unique_old)?;
                     fs::copy(&current_exe, &target_exe)?;
                 }
                 #[cfg(unix)]

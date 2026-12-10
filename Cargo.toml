@@ -1,6 +1,6 @@
 [package]
 name = "ecollm"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2021"
 description = "Token Saver CLI and Antigravity Plugin hook engine"
 license = "MIT"
