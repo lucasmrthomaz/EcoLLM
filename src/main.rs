@@ -133,7 +133,7 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum GaugeAction {
-    /// Set daily token quotas (oc-quota 0 = Free / no fixed cap)
+    /// Set daily token quotas and rolling quota-window lengths
     Set {
         /// Antigravity daily quota in tokens
         #[arg(long)]
@@ -141,6 +141,15 @@ enum GaugeAction {
         /// OpenCode daily quota in tokens (0 = Free)
         #[arg(long)]
         oc_quota: Option<usize>,
+        /// Antigravity rolling quota window in hours
+        #[arg(long)]
+        agy_window_hours: Option<u64>,
+        /// OpenCode rolling quota window in hours
+        #[arg(long)]
+        oc_window_hours: Option<u64>,
+        /// Delete persisted rolling-window starts (resets both windows)
+        #[arg(long)]
+        reset_windows: bool,
     },
 }
 
@@ -517,7 +526,13 @@ fn main() {
         Commands::Gauge { action, json } => {
             let data_dir = resolve_data_dir();
             match action {
-                Some(GaugeAction::Set { agy_quota, oc_quota }) => {
+                Some(GaugeAction::Set {
+                    agy_quota,
+                    oc_quota,
+                    agy_window_hours,
+                    oc_window_hours,
+                    reset_windows,
+                }) => {
                     let mut cfg = load_config(&data_dir);
                     if let Some(q) = agy_quota {
                         cfg.daily_quota_tokens = q.max(1);
@@ -525,9 +540,26 @@ fn main() {
                     if let Some(q) = oc_quota {
                         cfg.opencode_daily_quota_tokens = q;
                     }
+                    if let Some(h) = agy_window_hours {
+                        cfg.agy_window_hours = h.max(1);
+                    }
+                    if let Some(h) = oc_window_hours {
+                        cfg.oc_window_hours = h.max(1);
+                    }
                     if let Err(e) = save_config(&data_dir, &cfg) {
                         eprintln!("ecollm: failed to save config: {e}");
                         return;
+                    }
+                    if reset_windows {
+                        let path = metrics::quota_windows_path(&data_dir);
+                        if path.exists() {
+                            if let Err(e) = std::fs::remove_file(&path) {
+                                eprintln!(
+                                    "ecollm: warning: failed to reset quota windows at {}: {e}",
+                                    path.display()
+                                );
+                            }
+                        }
                     }
                     let (snapshot, _concise) = mcp::build_gauge_json();
                     println!(

@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::opencode::OpenCodeTodayStats;
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Duration, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -47,6 +47,101 @@ pub struct StatsSummary {
     pub today_terminal_saved_tokens: usize,
     pub today_opencode_runs: usize,
     pub by_category: BTreeMap<String, CategoryStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct QuotaWindows {
+    pub agy_window_start: Option<String>,
+    pub oc_window_start: Option<String>,
+}
+
+pub fn quota_windows_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("quota_windows.json")
+}
+
+fn load_quota_windows(data_dir: &Path) -> QuotaWindows {
+    fs::read_to_string(quota_windows_path(data_dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_quota_windows(data_dir: &Path, windows: &QuotaWindows) -> io::Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let json = serde_json::to_string_pretty(windows)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    fs::write(quota_windows_path(data_dir), json)
+}
+
+fn parse_window_start(start: &Option<String>) -> Option<DateTime<Utc>> {
+    start
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}
+
+fn window_remaining_secs(
+    start: &Option<String>,
+    hours: u64,
+    now: DateTime<Utc>,
+) -> Option<u64> {
+    let start = parse_window_start(start)?;
+    let end = start + Duration::hours(hours as i64);
+    Some((end - now).num_seconds().max(0) as u64)
+}
+
+fn update_window(
+    start_field: &mut Option<String>,
+    used: usize,
+    hours: u64,
+    now: DateTime<Utc>,
+    dirty: &mut bool,
+) -> Option<u64> {
+    if used > 0 {
+        let expired = match parse_window_start(start_field) {
+            None => true,
+            Some(start) => now >= start + Duration::hours(hours as i64),
+        };
+        if expired {
+            *start_field = Some(now.to_rfc3339());
+            *dirty = true;
+        }
+    }
+    window_remaining_secs(start_field, hours, now)
+}
+
+/// Starts (or resets) 5-hour-style rolling windows when usage is present and
+/// returns the remaining seconds for Antigravity and OpenCode respectively.
+pub fn update_and_get_window_resets(
+    data_dir: &Path,
+    agy_used: usize,
+    oc_used: usize,
+    agy_hours: u64,
+    oc_hours: u64,
+) -> (Option<u64>, Option<u64>) {
+    let mut windows = load_quota_windows(data_dir);
+    let now = Utc::now();
+    let mut dirty = false;
+
+    let agy_resets = update_window(&mut windows.agy_window_start, agy_used, agy_hours, now, &mut dirty);
+    let oc_resets = update_window(&mut windows.oc_window_start, oc_used, oc_hours, now, &mut dirty);
+
+    if dirty {
+        let _ = save_quota_windows(data_dir, &windows);
+    }
+
+    (agy_resets, oc_resets)
+}
+
+/// Formats seconds as a compact duration such as `"4h 12m"` or `"45m"`.
+pub fn format_duration_hm(secs: u64) -> String {
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
+    }
 }
 
 pub fn metrics_path(data_dir: &Path) -> PathBuf {
@@ -154,6 +249,14 @@ pub struct GaugeSnapshot {
     pub opencode_used_percent: Option<f64>,
     pub opencode_remaining_percent: Option<f64>,
     pub opencode_zone: String,
+
+    // Rolling quota windows (first-token style)
+    pub agy_window_hours: u64,
+    pub oc_window_hours: u64,
+    pub agy_resets_in_secs: Option<u64>,
+    pub oc_resets_in_secs: Option<u64>,
+    pub agy_resets_in: Option<String>,
+    pub oc_resets_in: Option<String>,
 
     // Combined fields
     pub combined_total_tokens: usize,
@@ -303,6 +406,12 @@ pub fn build_gauge_snapshot_with_sources(
         opencode_used_percent,
         opencode_remaining_percent,
         opencode_zone,
+        agy_window_hours: cfg.agy_window_hours,
+        oc_window_hours: cfg.oc_window_hours,
+        agy_resets_in_secs: None,
+        oc_resets_in_secs: None,
+        agy_resets_in: None,
+        oc_resets_in: None,
         combined_total_tokens,
         opencode_offload_percent,
         autonomy_multiplier,
@@ -324,7 +433,7 @@ pub fn build_gauge_snapshot(
     oc_stats: &OpenCodeTodayStats,
 ) -> GaugeSnapshot {
     let (agy_convs, agy_transcript_tokens) = scan_antigravity_transcripts_today();
-    build_gauge_snapshot_with_sources(
+    let mut snapshot = build_gauge_snapshot_with_sources(
         cfg,
         summary,
         oc_installed,
@@ -332,7 +441,21 @@ pub fn build_gauge_snapshot(
         oc_stats,
         agy_convs,
         agy_transcript_tokens,
-    )
+    );
+
+    let data_dir = crate::config::resolve_data_dir();
+    let (agy_resets, oc_resets) = update_and_get_window_resets(
+        &data_dir,
+        snapshot.today_antigravity_used_tokens,
+        oc_stats.total_active_tokens,
+        cfg.agy_window_hours,
+        cfg.oc_window_hours,
+    );
+    snapshot.agy_resets_in_secs = agy_resets;
+    snapshot.oc_resets_in_secs = oc_resets;
+    snapshot.agy_resets_in = agy_resets.map(format_duration_hm);
+    snapshot.oc_resets_in = oc_resets.map(format_duration_hm);
+    snapshot
 }
 
 pub fn format_stats_human(summary: &StatsSummary) -> String {
@@ -532,5 +655,49 @@ mod tests {
         assert_eq!(capped.opencode_zone, "red");
         assert!((capped.opencode_used_percent.unwrap() - 85.0).abs() < 0.1);
         assert!((capped.opencode_remaining_percent.unwrap() - 15.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn window_resets_and_duration_formatting() {
+        let tmp = env::temp_dir().join(format!("ecollm_windows_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // No usage -> no windows yet.
+        let (agy, oc) = update_and_get_window_resets(&tmp, 0, 0, 5, 5);
+        assert!(agy.is_none());
+        assert!(oc.is_none());
+        assert!(!quota_windows_path(&tmp).exists());
+
+        // Usage starts a fresh window (~5h remaining).
+        let (agy, oc) = update_and_get_window_resets(&tmp, 100, 50, 5, 5);
+        let agy = agy.expect("agy window");
+        let oc = oc.expect("oc window");
+        assert!(agy > 4 * 3600 && agy <= 5 * 3600, "agy={agy}");
+        assert!(oc > 4 * 3600 && oc <= 5 * 3600, "oc={oc}");
+        assert!(quota_windows_path(&tmp).exists());
+
+        // No new usage keeps the existing window active.
+        let (agy_again, _) = update_and_get_window_resets(&tmp, 0, 0, 5, 5);
+        assert!(agy_again.is_some());
+
+        // An expired window is restarted when usage resumes.
+        let expired = (Utc::now() - Duration::hours(6)).to_rfc3339();
+        save_quota_windows(
+            &tmp,
+            &QuotaWindows {
+                agy_window_start: Some(expired.clone()),
+                oc_window_start: Some(expired),
+            },
+        )
+        .unwrap();
+        let (agy_reset, oc_reset) = update_and_get_window_resets(&tmp, 10, 10, 5, 5);
+        assert!(agy_reset.expect("agy reset") > 4 * 3600);
+        assert!(oc_reset.expect("oc reset") > 4 * 3600);
+
+        assert_eq!(format_duration_hm(4 * 3600 + 12 * 60), "4h 12m");
+        assert_eq!(format_duration_hm(45 * 60), "45m");
+        assert_eq!(format_duration_hm(0), "0m");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

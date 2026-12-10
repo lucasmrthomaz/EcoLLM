@@ -49,6 +49,10 @@ type GaugeSnapshot = {
   opencode_used_percent: number | null;
   opencode_remaining_percent: number | null;
   opencode_zone: string;
+  agy_window_hours?: number;
+  oc_window_hours?: number;
+  agy_resets_in?: string | null;
+  oc_resets_in?: string | null;
   combined_total_tokens: number;
   opencode_offload_percent: number;
   autonomy_multiplier: number;
@@ -269,8 +273,11 @@ function buildTooltip(s: GaugeSnapshot | undefined, err: string | undefined): vs
   // Antigravity
   md.appendMarkdown(`**Antigravity** ${zoneEmoji(agyZone)} ${mdEscape(agyZone)}\n\n`);
   md.appendMarkdown(`\`${bar(s.used_percent)}\` ${fmtPct(s.used_percent, 1)} usado\n\n`);
+  const agyRenew = s.agy_resets_in
+    ? ` · Renova em ${s.agy_resets_in} (janela ${s.agy_window_hours ?? 5}h)`
+    : "";
   md.appendMarkdown(
-    `- Usado hoje: **${fmtTokens(s.today_antigravity_used_tokens)}** / ${fmtTokens(s.daily_quota_tokens)} (${fmtPct(s.remaining_percent, 1)} restante)\n`,
+    `- Usado hoje: **${fmtTokens(s.today_antigravity_used_tokens)}** / ${fmtTokens(s.daily_quota_tokens)} (${fmtPct(s.remaining_percent, 1)} restante)${agyRenew}\n`,
   );
   md.appendMarkdown(`- Economizado hoje: **${fmtTokens(s.today_saved_tokens)}** (terminal ${fmtTokens(s.today_terminal_saved_tokens)} + OpenCode ${fmtTokens(s.today_opencode_saved_tokens)})\n`);
   md.appendMarkdown(`- Transcripts AGY: ${fmtTokens(s.antigravity_transcript_tokens_today)} · conversas: ${s.antigravity_conversations_today}\n\n`);
@@ -287,6 +294,9 @@ function buildTooltip(s: GaugeSnapshot | undefined, err: string | undefined): vs
     `- Input ${fmtTokens(oc.input_tokens ?? 0)} · Output ${fmtTokens(oc.output_tokens ?? 0)} · Reasoning ${fmtTokens(oc.reasoning_tokens ?? 0)}\n`,
   );
   md.appendMarkdown(`- Cache read ${fmtTokens(oc.cache_read_tokens ?? 0)} · Steps ${oc.steps ?? 0} · Cost $${Number(oc.cost ?? 0).toFixed(4)}\n`);
+  if (s.oc_resets_in) {
+    md.appendMarkdown(`- Renova em ${s.oc_resets_in} (janela ${s.oc_window_hours ?? 5}h)\n`);
+  }
 
   const topModels = (oc.models || [])
     .slice()
@@ -339,6 +349,11 @@ async function showMenu(): Promise<void> {
       description: s ? (s.opencode_daily_quota_tokens === 0 ? "Free (0)" : `${s.opencode_daily_quota_tokens} tokens`) : undefined,
       action: "set-oc",
     },
+    {
+      label: "$(history) Reiniciar janelas (5h)",
+      description: "Recomeça as janelas rolling AGY e OC",
+      action: "reset-windows",
+    },
     { label: "$(graph) Open detailed panel", description: "Speedometers + KPIs ao vivo", action: "panel" },
   ];
 
@@ -387,6 +402,10 @@ async function showMenu(): Promise<void> {
         await pollOnce();
         return;
       }
+      case "reset-windows":
+        await execFileText(resolveBinary(), ["gauge", "set", "--reset-windows"], 20000);
+        await pollOnce();
+        return;
       case "panel":
         openPanel();
         return;
@@ -513,6 +532,7 @@ function getWebviewHtml(webview: vscode.Webview): string {
         <div class="k">Economizado</div><div id="agySaved" class="v">--</div>
         <div class="k">Sem EcoLLM</div><div id="agyWithout" class="v">--</div>
       </div>
+      <div id="agyRenew" class="foot"></div>
     </div>
 
     <div class="card">
@@ -538,6 +558,7 @@ function getWebviewHtml(webview: vscode.Webview): string {
         <div class="k">Cache read</div><div id="ocCache" class="v">--</div>
         <div class="k">Cost / steps</div><div id="ocCost" class="v">--</div>
       </div>
+      <div id="ocRenew" class="foot"></div>
     </div>
   </div>
 
@@ -608,6 +629,9 @@ function getWebviewHtml(webview: vscode.Webview): string {
     $('agyQuota').textContent = fmtTokens(s.daily_quota_tokens);
     $('agySaved').textContent = fmtTokens(s.today_saved_tokens);
     $('agyWithout').textContent = fmtTokens(s.today_without_ecollm_tokens);
+    $('agyRenew').textContent = s.agy_resets_in
+      ? ('Renova em ' + s.agy_resets_in + ' (janela ' + (s.agy_window_hours ?? 5) + 'h)')
+      : '';
 
     const ocFree = !s.opencode_daily_quota_tokens || s.opencode_daily_quota_tokens <= 0;
     const ocColor = ocFree ? '#14b8a6' : zoneColor(s.opencode_zone);
@@ -628,6 +652,9 @@ function getWebviewHtml(webview: vscode.Webview): string {
     $('ocIOR').textContent = fmtTokens(oc.input_tokens||0) + ' / ' + fmtTokens(oc.output_tokens||0) + ' / ' + fmtTokens(oc.reasoning_tokens||0);
     $('ocCache').textContent = fmtTokens(oc.cache_read_tokens||0);
     $('ocCost').textContent = '$' + Number(oc.cost||0).toFixed(4) + ' / ' + (oc.steps||0);
+    $('ocRenew').textContent = s.oc_resets_in
+      ? ('Renova em ' + s.oc_resets_in + ' (janela ' + (s.oc_window_hours ?? 5) + 'h)')
+      : '';
 
     const ocShare = clamp(s.opencode_offload_percent || 0, 0, 100);
     $('barAgy').style.width = (100 - ocShare) + '%';

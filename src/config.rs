@@ -71,6 +71,8 @@ pub struct Config {
     pub savings_notice_step_tokens: usize,
     pub daily_quota_tokens: usize,
     pub opencode_daily_quota_tokens: usize,
+    pub agy_window_hours: u64,
+    pub oc_window_hours: u64,
     pub max_cache_files: usize,
     pub max_cache_bytes: u64,
     pub bypass_commands: Vec<String>,
@@ -85,6 +87,8 @@ impl Default for Config {
             savings_notice_step_tokens: 2_000,
             daily_quota_tokens: 500_000,
             opencode_daily_quota_tokens: 0,
+            agy_window_hours: 5,
+            oc_window_hours: 5,
             max_cache_files: 100,
             max_cache_bytes: 20_971_520,
             bypass_commands: Vec::new(),
@@ -170,6 +174,8 @@ mod tests {
         assert_eq!(cfg.savings_notice_step_tokens, 2_000);
         assert_eq!(cfg.daily_quota_tokens, 500_000);
         assert_eq!(cfg.opencode_daily_quota_tokens, 0);
+        assert_eq!(cfg.agy_window_hours, 5);
+        assert_eq!(cfg.oc_window_hours, 5);
         assert_eq!(cfg.max_cache_files, 100);
         assert_eq!(cfg.max_cache_bytes, 20_971_520);
     }
