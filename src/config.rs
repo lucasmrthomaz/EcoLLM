@@ -57,7 +57,7 @@ impl Default for OpenCodeConfig {
             continue_session: true,
             archived: false,
             enforce_delegation: true,
-            direct_edit_limit: 2,
+            direct_edit_limit: 0,
             max_summary_chars: 3_500,
         }
     }

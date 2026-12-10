@@ -386,7 +386,7 @@ pub(crate) fn handle_pre_invocation_payload(
                 "EcoLLM OpenCode Overlay: ON · delegating heavy execution to OpenCode".to_string(),
             );
             model_msgs.push(
-                "OpenCode Overlay is ACTIVE: use call_mcp_tool(ServerName='ecollm_ecollm-opencode', ToolName='opencode_run') for exploration, multi-file edits (>2 files), refactoring, tests, and debugging."
+                "OpenCode-First is ACTIVE: always use call_mcp_tool(ServerName='ecollm_ecollm-opencode', ToolName='opencode_run') primarily for exploration, implementation, edits, refactoring, tests, and debugging until OpenCode's tokens/quota are exhausted."
                     .to_string(),
             );
         } else if opencode_runs > state.last_notified_opencode_runs {
@@ -570,5 +570,55 @@ mod tests {
         let cfg = Config::default();
         let payload = r#"{"invocationNum": 2, "conversationId": "c1"}"#;
         assert_eq!(handle_pre_invocation_payload(payload, &tmp, &cfg), "{}");
+    }
+
+    #[test]
+    fn pre_tool_denies_first_direct_edit_when_limit_is_zero() {
+        let tmp = env::temp_dir().join(format!("ecollm_hook_limit0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_bin = tmp.join("fake_opencode.exe");
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(&fake_bin, "").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.opencode.enabled = true;
+        cfg.opencode.enforce_delegation = true;
+        cfg.opencode.direct_edit_limit = 0;
+        cfg.opencode.binary_path = Some(fake_bin.to_string_lossy().to_string());
+
+        let edit_payload = r#"{
+            "conversationId": "c-limit0",
+            "toolCall": {
+                "name": "edit_file",
+                "args": { "Path": "d:/Projetos/EcoLLM/src/main.rs" }
+            }
+        }"#;
+
+        let r1 = handle_pre_tool_payload(edit_payload, &cfg, Path::new("ecollm"), &tmp);
+        assert_eq!(r1.decision, "deny");
+        assert!(r1.reason.unwrap().contains("opencode_run"));
+
+        // Artifact/config paths are still exempt
+        let artifact_payload = r#"{
+            "conversationId": "c-limit0",
+            "toolCall": {
+                "name": "write_file",
+                "args": { "Path": "C:/Users/example/.gemini/antigravity/brain/123/plan.md" }
+            }
+        }"#;
+        let r_art = handle_pre_tool_payload(artifact_payload, &cfg, Path::new("ecollm"), &tmp);
+        assert_eq!(r_art.decision, "allow");
+
+        let config_payload = r#"{
+            "conversationId": "c-limit0",
+            "toolCall": {
+                "name": "write_file",
+                "args": { "Path": "C:/Users/example/.gemini/config/settings.json" }
+            }
+        }"#;
+        let r_cfg = handle_pre_tool_payload(config_payload, &cfg, Path::new("ecollm"), &tmp);
+        assert_eq!(r_cfg.decision, "allow");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

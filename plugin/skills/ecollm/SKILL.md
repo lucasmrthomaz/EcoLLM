@@ -22,7 +22,7 @@ EcoLLM transparently compresses noisy terminal outputs via `PreToolUse`, display
   - `ecollm opencode status` — check detected OpenCode version, native background service status, and model tiers
   - `ecollm opencode service start|stop|restart|status` — manage the native v2 background server (zero cold start)
   - `ecollm opencode on` / `off` — toggle automatic OpenCode delegation
-  - `ecollm opencode config --model <provider/model#variant> --model-fast <...> --model-deep <...> --archived <false|true> --enforce-delegation <true|false> --direct-edit-limit <2>` (defaults: `archived=false`, `enforce_delegation=true`, `direct_edit_limit=2`)
+  - `ecollm opencode config --model <provider/model#variant> --model-fast <...> --model-deep <...> --archived <false|true> --enforce-delegation <true|false> --direct-edit-limit <0>` (defaults: `archived=false`, `enforce_delegation=true`, `direct_edit_limit=0`; OpenCode-First until token/quota exhaustion)
   - `ecollm delegate "<task>" [--complexity fast|default|deep] [--worktree <name>] [--fork] [-f <file>] [--new-session]`
   - MCP tools (`ecollm-opencode`): `opencode_status`, `opencode_run`, `opencode_configure`
 
