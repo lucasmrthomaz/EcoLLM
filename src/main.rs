@@ -3,6 +3,7 @@ mod config;
 mod doctor;
 mod exec;
 mod filters;
+mod handoff;
 mod hooks;
 mod init;
 mod mcp;
@@ -112,6 +113,15 @@ enum Commands {
         /// Start a fresh OpenCode session instead of continuing
         #[arg(long)]
         new_session: bool,
+        /// Context from Antigravity (decisions, state, findings) to inject into the prompt
+        #[arg(long)]
+        context: Option<String>,
+        /// Hard constraint OpenCode must respect (repeatable; persisted in the handoff ledger)
+        #[arg(long = "constraint")]
+        constraints: Vec<String>,
+        /// Expected output or verification check (repeatable)
+        #[arg(long = "expected")]
+        expected_outputs: Vec<String>,
         /// Output structured JSON result
         #[arg(long)]
         json: bool,
@@ -186,6 +196,15 @@ enum OpenCodeAction {
         enforce_delegation: Option<bool>,
         #[arg(long)]
         direct_edit_limit: Option<usize>,
+    },
+    /// Inspect or clear the workspace handoff ledger
+    Handoff {
+        /// Delete the persisted ledger for the workspace
+        #[arg(long)]
+        clear: bool,
+        /// Workspace directory (defaults to current directory)
+        #[arg(long)]
+        dir: Option<String>,
     },
     /// Manage the native OpenCode v2 background service
     Service {
@@ -319,6 +338,9 @@ fn main() {
             files,
             session,
             new_session,
+            context,
+            constraints,
+            expected_outputs,
             json,
         } => {
             let opts = opencode::DelegateOptions {
@@ -333,6 +355,9 @@ fn main() {
                 archived,
                 fork,
                 files,
+                context,
+                constraints,
+                expected_outputs,
             };
             match opencode::delegate_task(&opts) {
                 Ok(res) => {
@@ -477,6 +502,63 @@ fn main() {
                         serde_json::to_string_pretty(&cfg.opencode)
                             .unwrap_or_else(|_| "{}".to_string())
                     );
+                    0
+                }
+                OpenCodeAction::Handoff { clear, dir } => {
+                    let work_dir = dir.map(std::path::PathBuf::from).unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                    });
+                    if clear {
+                        match handoff::clear_handoff(&data_dir, &work_dir) {
+                            Ok(true) => println!(
+                                "Cleared workspace handoff ledger for {}.",
+                                work_dir.display()
+                            ),
+                            Ok(false) => println!(
+                                "No workspace handoff ledger found for {}.",
+                                work_dir.display()
+                            ),
+                            Err(e) => eprintln!("ecollm: failed to clear handoff ledger: {e}"),
+                        }
+                        return;
+                    }
+
+                    let ledger = handoff::load_handoff(&data_dir, &work_dir);
+                    let path = data_dir.join("handoff").join(format!(
+                        "{}.json",
+                        handoff::workspace_hash(&work_dir)
+                    ));
+                    println!("Workspace  : {}", ledger.workspace_path);
+                    println!("Ledger     : {}", path.display());
+                    println!("Entries    : {}", ledger.entries.len());
+                    println!(
+                        "Session    : {}",
+                        ledger.last_session_id.as_deref().unwrap_or("n/a")
+                    );
+                    if ledger.pinned_constraints.is_empty() {
+                        println!("Constraints: none");
+                    } else {
+                        println!("Constraints ({}):", ledger.pinned_constraints.len());
+                        for c in &ledger.pinned_constraints {
+                            println!("  - {c}");
+                        }
+                    }
+                    if !ledger.entries.is_empty() {
+                        println!("Recent turns:");
+                        for entry in ledger.entries.iter().rev().take(5) {
+                            println!(
+                                "  [{}] {} ({})",
+                                if entry.ok { "ok" } else { "error" },
+                                entry.task_summary,
+                                entry.timestamp
+                            );
+                            if !entry.outcome_summary.trim().is_empty() {
+                                let outcome: String =
+                                    entry.outcome_summary.chars().take(160).collect();
+                                println!("      outcome: {outcome}");
+                            }
+                        }
+                    }
                     0
                 }
                 OpenCodeAction::Service { cmd } => {

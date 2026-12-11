@@ -143,7 +143,10 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
                             "files": { "type": "array", "items": { "type": "string" }, "description": "Optional file paths to attach (-f) to the prompt." },
                             "session_id": { "type": "string", "description": "Optional explicit OpenCode session ID to continue." },
                             "continue_session": { "type": "boolean", "description": "Continue the last OpenCode session for this workspace (default: true)." },
-                            "new_session": { "type": "boolean", "description": "Force a fresh OpenCode session (default: false)." }
+                            "new_session": { "type": "boolean", "description": "Force a fresh OpenCode session (default: false)." },
+                            "context": { "type": "string", "description": "Relevant decisions, state, or findings from Antigravity to pass to OpenCode." },
+                            "constraints": { "type": "array", "items": { "type": "string" }, "description": "Hard constraints or invariants OpenCode must respect (persisted in workspace handoff ledger)." },
+                            "expected_outputs": { "type": "array", "items": { "type": "string" }, "description": "Specific deliverables or verification checks expected back." }
                         },
                         "required": ["task"]
                     }
@@ -164,7 +167,9 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
                             "continue_session": { "type": "boolean" },
                             "archived": { "type": "boolean" },
                             "enforce_delegation": { "type": "boolean" },
-                            "direct_edit_limit": { "type": "integer" }
+                            "direct_edit_limit": { "type": "integer" },
+                            "clear_handoff": { "type": "boolean" },
+                            "inject_handoff_context": { "type": "boolean" }
                         }
                     }
                 },
@@ -266,7 +271,22 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
         "opencode_status" => {
             let dir = args.get("dir").and_then(|v| v.as_str()).map(Path::new);
             let status = opencode::get_status(dir);
-            let text = serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".to_string());
+            let mut val = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
+            let work_dir = dir
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok());
+            if let Some(work_dir) = work_dir {
+                let data_dir = resolve_data_dir();
+                let handoff = crate::handoff::load_handoff(&data_dir, &work_dir);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("handoff_entries".to_string(), json!(handoff.entries.len()));
+                    obj.insert(
+                        "pinned_constraints".to_string(),
+                        json!(handoff.pinned_constraints),
+                    );
+                }
+            }
+            let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
             Ok(json!({
                 "content": [{ "type": "text", "text": text }]
             }))
@@ -301,6 +321,17 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
                 archived: args.get("archived").and_then(|v| v.as_bool()),
                 fork: args.get("fork").and_then(|v| v.as_bool()).unwrap_or(false),
                 files,
+                context: args.get("context").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                constraints: args
+                    .get("constraints")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default(),
+                expected_outputs: args
+                    .get("expected_outputs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default(),
             };
 
             match opencode::delegate_task(&opts) {
@@ -353,6 +384,9 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
             if let Some(v) = args.get("direct_edit_limit").and_then(|v| v.as_u64()) {
                 cfg.opencode.direct_edit_limit = v as usize;
             }
+            if let Some(v) = args.get("inject_handoff_context").and_then(|v| v.as_bool()) {
+                cfg.opencode.inject_handoff_context = v;
+            }
 
             if let Err(e) = save_config(&data_dir, &cfg) {
                 return Ok(json!({
@@ -361,9 +395,27 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
                 }));
             }
 
+            let mut note = String::new();
+            if args.get("clear_handoff").and_then(|v| v.as_bool()) == Some(true) {
+                match std::env::current_dir() {
+                    Ok(work_dir) => match crate::handoff::clear_handoff(&data_dir, &work_dir) {
+                        Ok(removed) => {
+                            note = format!(
+                                "\nHandoff ledger: {}",
+                                if removed { "cleared" } else { "already empty" }
+                            )
+                        }
+                        Err(e) => note = format!("\nFailed to clear handoff ledger: {e}"),
+                    },
+                    Err(e) => {
+                        note = format!("\nFailed to resolve workspace for handoff clear: {e}")
+                    }
+                }
+            }
+
             let text = serde_json::to_string_pretty(&cfg.opencode).unwrap_or_else(|_| "{}".to_string());
             Ok(json!({
-                "content": [{ "type": "text", "text": format!("Updated OpenCode config:\n{text}") }]
+                "content": [{ "type": "text", "text": format!("Updated OpenCode config:\n{text}{note}") }]
             }))
         }
         "ecollm_gauge" => {

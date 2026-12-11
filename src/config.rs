@@ -41,6 +41,8 @@ pub struct OpenCodeConfig {
     pub enforce_delegation: bool,
     pub direct_edit_limit: usize,
     pub max_summary_chars: usize,
+    pub handoff_max_entries: usize,
+    pub inject_handoff_context: bool,
 }
 
 impl Default for OpenCodeConfig {
@@ -58,7 +60,9 @@ impl Default for OpenCodeConfig {
             archived: false,
             enforce_delegation: true,
             direct_edit_limit: 0,
-            max_summary_chars: 3_500,
+            max_summary_chars: 12_000,
+            handoff_max_entries: 8,
+            inject_handoff_context: true,
         }
     }
 }
