@@ -3,6 +3,7 @@ mod config;
 mod doctor;
 mod exec;
 mod filters;
+mod handoff;
 mod hooks;
 mod init;
 mod mcp;
@@ -112,6 +113,15 @@ enum Commands {
         /// Start a fresh OpenCode session instead of continuing
         #[arg(long)]
         new_session: bool,
+        /// Context from Antigravity (decisions, state, findings) to inject into the prompt
+        #[arg(long)]
+        context: Option<String>,
+        /// Hard constraint OpenCode must respect (repeatable; persisted in the handoff ledger)
+        #[arg(long = "constraint")]
+        constraints: Vec<String>,
+        /// Expected output or verification check (repeatable)
+        #[arg(long = "expected")]
+        expected_outputs: Vec<String>,
         /// Output structured JSON result
         #[arg(long)]
         json: bool,
@@ -120,6 +130,36 @@ enum Commands {
     Opencode {
         #[command(subcommand)]
         action: OpenCodeAction,
+    },
+    /// Show the EcoLLM quota gauge snapshot or adjust daily quotas
+    Gauge {
+        #[command(subcommand)]
+        action: Option<GaugeAction>,
+        /// Output the gauge snapshot as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GaugeAction {
+    /// Set daily token quotas and rolling quota-window lengths
+    Set {
+        /// Antigravity daily quota in tokens
+        #[arg(long)]
+        agy_quota: Option<usize>,
+        /// OpenCode daily quota in tokens (0 = Free)
+        #[arg(long)]
+        oc_quota: Option<usize>,
+        /// Antigravity rolling quota window in hours
+        #[arg(long)]
+        agy_window_hours: Option<u64>,
+        /// OpenCode rolling quota window in hours
+        #[arg(long)]
+        oc_window_hours: Option<u64>,
+        /// Delete persisted rolling-window starts (resets both windows)
+        #[arg(long)]
+        reset_windows: bool,
     },
 }
 
@@ -152,6 +192,19 @@ enum OpenCodeAction {
         continue_session: Option<bool>,
         #[arg(long)]
         archived: Option<bool>,
+        #[arg(long)]
+        enforce_delegation: Option<bool>,
+        #[arg(long)]
+        direct_edit_limit: Option<usize>,
+    },
+    /// Inspect or clear the workspace handoff ledger
+    Handoff {
+        /// Delete the persisted ledger for the workspace
+        #[arg(long)]
+        clear: bool,
+        /// Workspace directory (defaults to current directory)
+        #[arg(long)]
+        dir: Option<String>,
     },
     /// Manage the native OpenCode v2 background service
     Service {
@@ -285,6 +338,9 @@ fn main() {
             files,
             session,
             new_session,
+            context,
+            constraints,
+            expected_outputs,
             json,
         } => {
             let opts = opencode::DelegateOptions {
@@ -299,6 +355,9 @@ fn main() {
                 archived,
                 fork,
                 files,
+                context,
+                constraints,
+                expected_outputs,
             };
             match opencode::delegate_task(&opts) {
                 Ok(res) => {
@@ -400,6 +459,8 @@ fn main() {
                     auto_approve,
                     continue_session,
                     archived,
+                    enforce_delegation,
+                    direct_edit_limit,
                 } => {
                     let mut cfg = load_config(&data_dir);
                     if let Some(m) = model {
@@ -426,6 +487,12 @@ fn main() {
                     if let Some(ar) = archived {
                         cfg.opencode.archived = ar;
                     }
+                    if let Some(ed) = enforce_delegation {
+                        cfg.opencode.enforce_delegation = ed;
+                    }
+                    if let Some(lim) = direct_edit_limit {
+                        cfg.opencode.direct_edit_limit = lim;
+                    }
                     if let Err(e) = save_config(&data_dir, &cfg) {
                         eprintln!("ecollm: failed to save config: {e}");
                         return;
@@ -435,6 +502,63 @@ fn main() {
                         serde_json::to_string_pretty(&cfg.opencode)
                             .unwrap_or_else(|_| "{}".to_string())
                     );
+                    0
+                }
+                OpenCodeAction::Handoff { clear, dir } => {
+                    let work_dir = dir.map(std::path::PathBuf::from).unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                    });
+                    if clear {
+                        match handoff::clear_handoff(&data_dir, &work_dir) {
+                            Ok(true) => println!(
+                                "Cleared workspace handoff ledger for {}.",
+                                work_dir.display()
+                            ),
+                            Ok(false) => println!(
+                                "No workspace handoff ledger found for {}.",
+                                work_dir.display()
+                            ),
+                            Err(e) => eprintln!("ecollm: failed to clear handoff ledger: {e}"),
+                        }
+                        return;
+                    }
+
+                    let ledger = handoff::load_handoff(&data_dir, &work_dir);
+                    let path = data_dir.join("handoff").join(format!(
+                        "{}.json",
+                        handoff::workspace_hash(&work_dir)
+                    ));
+                    println!("Workspace  : {}", ledger.workspace_path);
+                    println!("Ledger     : {}", path.display());
+                    println!("Entries    : {}", ledger.entries.len());
+                    println!(
+                        "Session    : {}",
+                        ledger.last_session_id.as_deref().unwrap_or("n/a")
+                    );
+                    if ledger.pinned_constraints.is_empty() {
+                        println!("Constraints: none");
+                    } else {
+                        println!("Constraints ({}):", ledger.pinned_constraints.len());
+                        for c in &ledger.pinned_constraints {
+                            println!("  - {c}");
+                        }
+                    }
+                    if !ledger.entries.is_empty() {
+                        println!("Recent turns:");
+                        for entry in ledger.entries.iter().rev().take(5) {
+                            println!(
+                                "  [{}] {} ({})",
+                                if entry.ok { "ok" } else { "error" },
+                                entry.task_summary,
+                                entry.timestamp
+                            );
+                            if !entry.outcome_summary.trim().is_empty() {
+                                let outcome: String =
+                                    entry.outcome_summary.chars().take(160).collect();
+                                println!("      outcome: {outcome}");
+                            }
+                        }
+                    }
                     0
                 }
                 OpenCodeAction::Service { cmd } => {
@@ -478,6 +602,67 @@ fn main() {
                             1
                         }
                     }
+                }
+            }
+        }
+        Commands::Gauge { action, json } => {
+            let data_dir = resolve_data_dir();
+            match action {
+                Some(GaugeAction::Set {
+                    agy_quota,
+                    oc_quota,
+                    agy_window_hours,
+                    oc_window_hours,
+                    reset_windows,
+                }) => {
+                    let mut cfg = load_config(&data_dir);
+                    if let Some(q) = agy_quota {
+                        cfg.daily_quota_tokens = q.max(1);
+                    }
+                    if let Some(q) = oc_quota {
+                        cfg.opencode_daily_quota_tokens = q;
+                    }
+                    if let Some(h) = agy_window_hours {
+                        cfg.agy_window_hours = h.max(1);
+                    }
+                    if let Some(h) = oc_window_hours {
+                        cfg.oc_window_hours = h.max(1);
+                    }
+                    if let Err(e) = save_config(&data_dir, &cfg) {
+                        eprintln!("ecollm: failed to save config: {e}");
+                        return;
+                    }
+                    if reset_windows {
+                        let path = metrics::quota_windows_path(&data_dir);
+                        if path.exists() {
+                            if let Err(e) = std::fs::remove_file(&path) {
+                                eprintln!(
+                                    "ecollm: warning: failed to reset quota windows at {}: {e}",
+                                    path.display()
+                                );
+                            }
+                        }
+                    }
+                    let (snapshot, _concise) = mcp::build_gauge_json();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&snapshot)
+                            .unwrap_or_else(|_| "{}".to_string())
+                    );
+                    0
+                }
+                None => {
+                    let (snapshot, concise) = mcp::build_gauge_json();
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&snapshot)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                    } else {
+                        println!("{concise}");
+                    }
+                    0
                 }
             }
         }

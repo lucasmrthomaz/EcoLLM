@@ -50,22 +50,27 @@ pub fn run_doctor() -> i32 {
             .join("auto-capture")
             .join("SKILL.md")
             .exists();
+        let ide_vsix_ok = plugin_dir
+            .join("ide")
+            .join("ecollm-statusbar.vsix")
+            .exists();
         println!(
-            "Plugin bundle : {} (manifest={}, hooks={}, mcp={}, rules={}, skill={}, auto_capture={})",
+            "Plugin bundle : {} (manifest={}, hooks={}, mcp={}, rules={}, skill={}, auto_capture={}, ide_vsix={})",
             plugin_dir.display(),
             manifest_ok,
             hooks_ok,
             mcp_ok,
             rules_ok,
             skill_ok,
-            auto_capture_ok
+            auto_capture_ok,
+            ide_vsix_ok
         );
     }
 
     // In-process hook serialization self-check
     let sample_hook = r#"{"conversationId":"doctor","toolCall":{"name":"run_command","args":{"CommandLine":"git status"}}}"#;
     let exe = env::current_exe().unwrap_or_else(|_| Path::new("ecollm").to_path_buf());
-    let out = hooks::handle_pre_tool_payload(sample_hook, &Config::default(), &exe);
+    let out = hooks::handle_pre_tool_payload(sample_hook, &Config::default(), &exe, &data_dir);
     let hook_ok = out.decision == "allow" && out.overwrite.is_some();
     println!("Hook self-test: {}", if hook_ok { "PASS" } else { "FAIL" });
 

@@ -53,6 +53,9 @@ pub struct DelegateOptions {
     pub archived: Option<bool>,
     pub fork: bool,
     pub files: Vec<String>,
+    pub context: Option<String>,
+    pub constraints: Vec<String>,
+    pub expected_outputs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +70,49 @@ pub struct DelegateResult {
     pub raw_cache_id: Option<String>,
     pub raw_tokens: usize,
     pub summary_tokens: usize,
+    pub tool_actions: Vec<String>,
+    pub files_touched: Vec<String>,
+    pub errors: Vec<String>,
+    pub handoff_recorded: bool,
+    pub session_recovered: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParsedOpenCodeOutput {
+    pub session_id: Option<String>,
+    pub text: String,
+    pub tool_actions: Vec<String>,
+    pub files_touched: Vec<String>,
+    pub commands_run: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OpenCodeModelUsage {
+    pub id: String,
+    pub provider_id: String,
+    pub steps: usize,
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+    pub reasoning_tokens: usize,
+    pub cache_read_tokens: usize,
+    pub cost: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OpenCodeTodayStats {
+    pub available: bool,
+    pub sessions: usize,
+    pub prompts: usize,
+    pub steps: usize,
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+    pub reasoning_tokens: usize,
+    pub cache_read_tokens: usize,
+    pub cache_write_tokens: usize,
+    pub total_active_tokens: usize,
+    pub cost: f64,
+    pub models: Vec<OpenCodeModelUsage>,
 }
 
 fn sessions_path(data_dir: &Path) -> PathBuf {
@@ -283,6 +329,36 @@ pub fn detect_opencode(cfg: &Config) -> Option<DetectedOpenCode> {
     });
 
     detected.into_iter().next()
+}
+
+/// Fast zero-spawn check for whether an OpenCode binary exists on this machine.
+/// Safe to call inside synchronous PreToolUse / PreInvocation hooks (<5ms).
+pub fn has_opencode_binary(cfg: &Config) -> bool {
+    if let Some(ref custom) = cfg.opencode.binary_path {
+        if Path::new(custom.trim()).is_file() {
+            return true;
+        }
+    }
+    !collect_candidate_binaries().is_empty()
+}
+
+/// Best-effort start of the native OpenCode v2 background service if not already running.
+pub fn start_service_if_v2(cfg: &Config) -> bool {
+    let Some(detected) = detect_opencode(cfg) else {
+        return false;
+    };
+    let major = detected.semver.map(|v| v.0).unwrap_or(0);
+    if major < 2 {
+        return false;
+    }
+    if probe_service_status(&detected.path) {
+        return true;
+    }
+    let args = vec!["service".to_string(), "start".to_string()];
+    let Ok(out) = build_opencode_command(&detected.path, &args).output() else {
+        return false;
+    };
+    out.status.success() || probe_service_status(&detected.path)
 }
 
 pub fn parse_host_port(server_url: &str) -> Option<(String, u16)> {
@@ -516,23 +592,64 @@ pub fn build_run_args(
     (args, transport)
 }
 
-pub fn parse_ndjson_events(raw: &str) -> (Option<String>, String) {
-    let mut session_id: Option<String> = None;
-    let mut text_parts: Vec<String> = Vec::new();
+fn push_unique(target: &mut Vec<String>, value: &str) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !target.iter().any(|v| v == trimmed) {
+        target.push(trimmed.to_string());
+    }
+}
+
+fn json_str(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn truncate_for_log(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str("...");
+    out
+}
+
+fn extract_tool_detail(input: &Value) -> (Option<String>, Option<String>) {
+    let file = json_str(input, "filePath")
+        .or_else(|| json_str(input, "file_path"))
+        .or_else(|| json_str(input, "path"));
+    let command = json_str(input, "command").or_else(|| json_str(input, "CommandLine"));
+    if let Some(f) = file {
+        (Some(f), None)
+    } else if let Some(c) = command {
+        (None, Some(c))
+    } else {
+        (None, None)
+    }
+}
+
+pub fn parse_ndjson_events_detailed(raw: &str) -> ParsedOpenCodeOutput {
+    let mut out = ParsedOpenCodeOutput::default();
+    let mut any_text = String::new();
+    let mut last_text: Option<String> = None;
     let mut saw_json = false;
 
     for line in raw.lines() {
-        let t = line.trim();
-        if !t.starts_with('{') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(t) else {
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
         saw_json = true;
 
-        if session_id.is_none() {
-            session_id = val
+        if out.session_id.is_none() {
+            out.session_id = val
                 .get("sessionID")
                 .or_else(|| val.get("sessionId"))
                 .or_else(|| val.get("session_id"))
@@ -540,72 +657,303 @@ pub fn parse_ndjson_events(raw: &str) -> (Option<String>, String) {
                 .map(|s| s.to_string());
         }
 
-        if let Some(part_text) = val
-            .get("part")
+        if let Some(err) = val.get("error") {
+            let msg = err
+                .as_str()
+                .map(|s| s.to_string())
+                .or_else(|| json_str(err, "message"))
+                .or_else(|| json_str(err, "name"))
+                .or_else(|| {
+                    err.get("data")
+                        .and_then(|d| d.get("message"))
+                        .and_then(|m| m.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_else(|| truncate_for_log(&err.to_string(), 240));
+            push_unique(&mut out.errors, &msg);
+        }
+
+        let event_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let part = val.get("part");
+        let part_type = part
+            .and_then(|p| p.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        // Tool events (v2 NDJSON): type == "tool_call"/"tool_use" or part.type == "tool"
+        let tool_name = val
+            .get("tool")
+            .and_then(|v| v.as_str())
+            .or_else(|| part.and_then(|p| p.get("tool")).and_then(|v| v.as_str()))
+            .map(|s| s.to_string());
+        let is_tool_event = event_type == "tool_call"
+            || event_type == "tool_use"
+            || part_type == "tool"
+            || part_type == "tool_use"
+            || part_type == "tool_call"
+            || tool_name.is_some();
+
+        if is_tool_event {
+            let name = tool_name.unwrap_or_else(|| "tool".to_string());
+            let state = part.and_then(|p| p.get("state")).or_else(|| val.get("state"));
+            let status = state
+                .and_then(|s| s.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let input = state
+                .and_then(|s| s.get("input"))
+                .or_else(|| val.get("input"))
+                .or_else(|| part.and_then(|p| p.get("input")))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let (file, command) = extract_tool_detail(&input);
+            if let Some(f) = file.clone() {
+                push_unique(&mut out.files_touched, &f);
+            }
+            if let Some(c) = command.clone() {
+                push_unique(&mut out.commands_run, &c);
+            }
+            let target = file.or(command).unwrap_or_default();
+            let mut summary = name.clone();
+            if !target.is_empty() {
+                summary.push_str(": ");
+                summary.push_str(&truncate_for_log(&target, 160));
+            }
+            if !status.is_empty() {
+                summary.push_str(" [");
+                summary.push_str(status);
+                summary.push(']');
+            }
+            push_unique(&mut out.tool_actions, &summary);
+
+            if let Some(err) = state.and_then(|s| s.get("error")) {
+                let msg = err
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| json_str(err, "message"))
+                    .unwrap_or_else(|| truncate_for_log(&err.to_string(), 240));
+                push_unique(&mut out.errors, &format!("{name}: {msg}"));
+            } else if status == "error" {
+                push_unique(&mut out.errors, &format!("{name}: tool reported error"));
+            }
+        }
+
+        let is_text = event_type.contains("text") || part_type.contains("text");
+        let text = part
             .and_then(|p| p.get("text"))
             .and_then(|v| v.as_str())
-        {
-            if !part_text.trim().is_empty() {
-                text_parts.push(part_text.to_string());
+            .or_else(|| val.get("text").and_then(|v| v.as_str()))
+            .map(|s| s.to_string());
+
+        if let Some(t) = text {
+            if !t.trim().is_empty() {
+                if is_text || last_text.is_none() {
+                    if !any_text.is_empty() {
+                        any_text.push_str("\n\n");
+                    }
+                    any_text.push_str(&t);
+                }
+                last_text = Some(t);
             }
-        } else if let Some(msg_text) = val.get("text").and_then(|v| v.as_str()) {
-            if !msg_text.trim().is_empty() {
-                text_parts.push(msg_text.to_string());
-            }
-        } else if let Some(err_msg) = val
-            .get("error")
-            .and_then(|e| {
-                e.get("data")
-                    .and_then(|d| d.get("message"))
-                    .or_else(|| e.get("message"))
-            })
-            .and_then(|v| v.as_str())
-        {
-            text_parts.push(format!("ERROR: {err_msg}"));
         }
     }
 
-    if saw_json && !text_parts.is_empty() {
-        (session_id, text_parts.join("\n"))
+    out.text = if !any_text.trim().is_empty() {
+        any_text.trim().to_string()
+    } else if let Some(t) = last_text {
+        t.trim().to_string()
+    } else if saw_json {
+        // JSON seen but no text extracted; fall back to cleaned raw for visibility.
+        ansi::clean_terminal_noise(raw).trim().to_string()
     } else {
-        (session_id, ansi::clean_terminal_noise(raw))
-    }
+        ansi::clean_terminal_noise(raw).trim().to_string()
+    };
+
+    out
+}
+
+#[allow(dead_code)]
+pub fn parse_ndjson_events(raw: &str) -> (Option<String>, String) {
+    let parsed = parse_ndjson_events_detailed(raw);
+    (parsed.session_id, parsed.text)
 }
 
 fn collect_git_changes(dir: &Path) -> String {
-    let status = Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "status", "--short"])
-        .output();
-    let Ok(st) = status else {
-        return String::new();
+    let mut status_cmd = Command::new("git");
+    status_cmd.args(["-C"]).arg(dir).args(["status", "--short"]);
+    let status_lines: Vec<String> = match status_cmd.output() {
+        Ok(o) if o.status.success() => {
+            let raw = String::from_utf8_lossy(&o.stdout);
+            raw.lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.trim_end().to_string())
+                .collect()
+        }
+        _ => Vec::new(),
     };
-    if !st.status.success() {
-        return String::new();
+
+    let mut diff_cmd = Command::new("git");
+    diff_cmd.args(["-C"]).arg(dir).args(["diff", "--stat"]);
+    let diff_lines: Vec<String> = match diff_cmd.output() {
+        Ok(o) if o.status.success() => {
+            let raw = String::from_utf8_lossy(&o.stdout);
+            raw.lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.trim_end().to_string())
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+
+    let mut out = String::new();
+    if !status_lines.is_empty() {
+        let total = status_lines.len();
+        let show: Vec<String> = status_lines.into_iter().take(40).collect();
+        out.push_str("status:\n");
+        out.push_str(&show.join("\n"));
+        if total > 40 {
+            out.push_str(&format!("\n... (+{} more files)", total - 40));
+        }
     }
-    let st_text = String::from_utf8_lossy(&st.stdout).trim().to_string();
-    if st_text.is_empty() {
-        return "clean (no working tree changes)".to_string();
+
+    if !diff_lines.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let total = diff_lines.len();
+        let show: Vec<String> = diff_lines.into_iter().take(30).collect();
+        out.push_str("diff --stat:\n");
+        out.push_str(&show.join("\n"));
+        if total > 30 {
+            out.push_str(&format!("\n... (+{} more lines)", total - 30));
+        }
     }
-    let lines: Vec<&str> = st_text.lines().take(25).collect();
-    let mut out = lines.join("\n");
-    let total = st_text.lines().count();
-    if total > 25 {
-        out.push_str(&format!("\n... (+{} more files)", total - 25));
+
+    out
+}
+
+fn is_section_heading(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.starts_with('#') {
+        return true;
+    }
+    t.starts_with("**")
+        && t.ends_with("**")
+        && t.chars().count() <= 120
+        && t.chars().count() >= 4
+}
+
+pub fn preserve_summary_with_index(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let total = trimmed.chars().count();
+    if total <= max_chars {
+        return trimmed.to_string();
+    }
+
+    // Keep head ~45% and tail ~50% (leaving room for the marker).
+    let head_chars = ((max_chars as f64) * 0.45).round() as usize;
+    let tail_chars = ((max_chars as f64) * 0.50).round() as usize;
+    let head_chars = head_chars.max(200).min(total);
+    let tail_chars = tail_chars.max(200).min(total.saturating_sub(head_chars));
+
+    let head: String = trimmed.chars().take(head_chars).collect();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let tail_start = chars.len().saturating_sub(tail_chars);
+    let tail: String = chars[tail_start..].iter().collect();
+
+    // Collect section headings from the omitted middle for a compact index.
+    let middle_start = head_chars.min(chars.len());
+    let middle_end = tail_start.min(chars.len());
+    let middle: String = if middle_start < middle_end {
+        chars[middle_start..middle_end].iter().collect()
+    } else {
+        String::new()
+    };
+    let mut sections: Vec<String> = Vec::new();
+    for line in middle.lines() {
+        if is_section_heading(line) {
+            let clean = line.trim().trim_start_matches('#').trim().trim_matches('*').trim();
+            if !clean.is_empty() {
+                push_unique(&mut sections, &truncate_for_log(clean, 80));
+            }
+            if sections.len() >= 8 {
+                break;
+            }
+        }
+    }
+    let omitted = total.saturating_sub(head_chars).saturating_sub(tail_chars);
+    let section_index = if sections.is_empty() {
+        "none".to_string()
+    } else {
+        sections.join(" | ")
+    };
+
+    format!(
+        "{head}\n\n... [{omitted} chars omitted | sections: {section_index} | full log: ecollm raw <id>] ...\n\n{tail}"
+    )
+}
+
+
+fn build_readable_cache_log(
+    summary: &str,
+    raw: &str,
+    tool_actions: &[String],
+    errors: &[String],
+    changed_files: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str("=== SUMMARY / ASSISTANT OUTPUT ===\n");
+    out.push_str(summary.trim());
+    out.push_str("\n\n");
+
+    if !tool_actions.is_empty() {
+        out.push_str("=== TOOL ACTIONS ===\n");
+        for a in tool_actions {
+            out.push_str("- ");
+            out.push_str(a);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
+    if !errors.is_empty() {
+        out.push_str("=== ERRORS ===\n");
+        for e in errors {
+            out.push_str("- ");
+            out.push_str(e);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
+    if !changed_files.trim().is_empty() {
+        out.push_str("=== GIT STATUS & DIFF STAT ===\n");
+        out.push_str(changed_files.trim());
+        out.push_str("\n\n");
+    }
+
+    out.push_str("=== RAW OUTPUT / NDJSON ===\n");
+    out.push_str(raw);
+    if !raw.ends_with('\n') {
+        out.push('\n');
     }
     out
 }
 
-fn truncate_summary(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    let tail_budget = max_chars.saturating_sub(60);
-    let chars: Vec<char> = trimmed.chars().collect();
-    let tail: String = chars[chars.len().saturating_sub(tail_budget)..]
-        .iter()
-        .collect();
-    format!("... [truncated; use ecollm raw <id> for full log] ...\n{tail}")
+pub fn is_stale_session_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let mentions_session = lower.contains("session");
+    let stale = lower.contains("not found")
+        || lower.contains("does not exist")
+        || lower.contains("no such session")
+        || lower.contains("unknown session")
+        || lower.contains("invalid session")
+        || (lower.contains("session id")
+            && (lower.contains("invalid") || lower.contains("missing")));
+    mentions_session && stale
 }
 
 pub fn delegate_task(opts: &DelegateOptions) -> Result<DelegateResult, String> {
@@ -628,10 +976,25 @@ pub fn delegate_task(opts: &DelegateOptions) -> Result<DelegateResult, String> {
         .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     let sessions = load_sessions(&data_dir);
-    let saved_sid = sessions.get(&normalize_dir_key(&work_dir)).map(String::as_str);
+    let saved_sid_owned = sessions.get(&normalize_dir_key(&work_dir)).cloned();
+    let saved_sid = saved_sid_owned.as_deref();
 
-    let (args, transport) =
-        build_run_args(opts, &cfg, &work_dir, major_version, saved_sid);
+    let handoff = crate::handoff::load_handoff(&data_dir, &work_dir);
+    let rendered_task = crate::handoff::render_prompt_with_handoff(
+        &opts.task,
+        opts.context.as_deref(),
+        &opts.constraints,
+        &opts.expected_outputs,
+        &handoff,
+        cfg.opencode.inject_handoff_context,
+    );
+
+    let mut run_opts = opts.clone();
+    run_opts.task = rendered_task.clone();
+
+    let mut session_recovered = false;
+    let (args, transport) = build_run_args(&run_opts, &cfg, &work_dir, major_version, saved_sid);
+    let used_saved_session = opts.session_id.is_none() && !opts.new_session && saved_sid.is_some();
 
     let start = Instant::now();
     let mut cmd = build_opencode_command(&detected.path, &args);
@@ -639,31 +1002,68 @@ pub fn delegate_task(opts: &DelegateOptions) -> Result<DelegateResult, String> {
     let output = cmd
         .output()
         .map_err(|e| format!("failed to execute OpenCode: {e}"))?;
-    let duration_ms = start.elapsed().as_millis() as u64;
-    let exit_code = output.status.code().unwrap_or(1);
+    let mut duration_ms = start.elapsed().as_millis() as u64;
+    let mut exit_code = output.status.code().unwrap_or(1);
 
-    let stdout_str = String::from_utf8_lossy(&output.stdout);
-    let stderr_str = String::from_utf8_lossy(&output.stderr);
-    let raw = if stderr_str.trim().is_empty() {
-        stdout_str.into_owned()
+    let stdout_str = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr_str = String::from_utf8_lossy(&output.stderr).into_owned();
+    let mut raw = if stderr_str.trim().is_empty() {
+        stdout_str
     } else if stdout_str.trim().is_empty() {
-        stderr_str.into_owned()
+        stderr_str
     } else {
         format!("{}\n{}", stdout_str.trim_end(), stderr_str.trim_end())
     };
 
-    let (parsed_sid, extracted_text) = parse_ndjson_events(&raw);
-    if let Some(ref sid) = parsed_sid {
+    let mut parsed = parse_ndjson_events_detailed(&raw);
+
+    // Automatic stale-session recovery: retry once without -s, with full handoff context.
+    let stale = used_saved_session
+        && exit_code != 0
+        && (is_stale_session_error(&raw)
+            || parsed.errors.iter().any(|e| is_stale_session_error(e)));
+    if stale {
+        session_recovered = true;
+        let mut retry_opts = run_opts.clone();
+        retry_opts.new_session = true;
+        retry_opts.session_id = None;
+        let (retry_args, _retry_transport) =
+            build_run_args(&retry_opts, &cfg, &work_dir, major_version, None);
+        let retry_start = Instant::now();
+        let mut retry_cmd = build_opencode_command(&detected.path, &retry_args);
+        retry_cmd.current_dir(&work_dir);
+        if let Ok(retry_out) = retry_cmd.output() {
+            duration_ms = start.elapsed().as_millis() as u64 + retry_start.elapsed().as_millis() as u64;
+            exit_code = retry_out.status.code().unwrap_or(1);
+            let retry_stdout = String::from_utf8_lossy(&retry_out.stdout).into_owned();
+            let retry_stderr = String::from_utf8_lossy(&retry_out.stderr).into_owned();
+            raw = if retry_stderr.trim().is_empty() {
+                retry_stdout
+            } else if retry_stdout.trim().is_empty() {
+                retry_stderr
+            } else {
+                format!("{}\n{}", retry_stdout.trim_end(), retry_stderr.trim_end())
+            };
+            parsed = parse_ndjson_events_detailed(&raw);
+            // keep original transport label but mark recovery in result
+        } else {
+            // keep original failure if retry could not execute
+            duration_ms = start.elapsed().as_millis() as u64;
+        }
+    }
+
+    if let Some(ref sid) = parsed.session_id {
         save_session(&data_dir, &work_dir, sid);
     }
 
-    let summary = truncate_summary(&extracted_text, cfg.opencode.max_summary_chars);
+    let summary = preserve_summary_with_index(&parsed.text, cfg.opencode.max_summary_chars);
     let changed_files = collect_git_changes(&work_dir);
 
     let raw_tokens = tokens::estimate_tokens(&raw);
     let summary_tokens = tokens::estimate_tokens(&summary);
     let saved_tokens = raw_tokens.saturating_sub(summary_tokens);
-    let raw_cache_id = cache::save_raw(&data_dir, &raw, &cfg).ok();
+    let readable_log = build_readable_cache_log(&parsed.text, &raw, &parsed.tool_actions, &parsed.errors, &changed_files);
+    let raw_cache_id = cache::save_raw(&data_dir, &readable_log, &cfg).ok();
 
     let preview: String = format!("opencode: {}", opts.task)
         .split_whitespace()
@@ -691,17 +1091,43 @@ pub fn delegate_task(opts: &DelegateOptions) -> Result<DelegateResult, String> {
         },
     );
 
+    let handoff_entry = crate::handoff::HandoffEntry {
+        timestamp: metrics::now_iso(),
+        session_id: parsed.session_id.clone(),
+        task_summary: truncate_for_log(opts.task.trim(), 180),
+        decisions: Vec::new(),
+        constraints: opts.constraints.clone(),
+        files_touched: parsed.files_touched.clone(),
+        commands_run: parsed.commands_run.clone(),
+        errors: parsed.errors.clone(),
+        outcome_summary: truncate_for_log(&parsed.text, 400),
+        ok: exit_code == 0,
+        raw_cache_id: raw_cache_id.clone(),
+    };
+    crate::handoff::record_handoff(
+        &data_dir,
+        &work_dir,
+        handoff_entry,
+        cfg.opencode.handoff_max_entries,
+        &opts.constraints,
+    );
+
     Ok(DelegateResult {
         ok: exit_code == 0,
         exit_code,
         transport,
-        session_id: parsed_sid,
+        session_id: parsed.session_id,
         duration_ms,
         summary,
         changed_files,
         raw_cache_id,
         raw_tokens,
         summary_tokens,
+        tool_actions: parsed.tool_actions,
+        files_touched: parsed.files_touched,
+        errors: parsed.errors,
+        handoff_recorded: true,
+        session_recovered,
     })
 }
 
@@ -717,17 +1143,194 @@ pub fn format_delegate_report(res: &DelegateResult) -> String {
     if let Some(ref sid) = res.session_id {
         out.push_str(&format!("session: {sid}\n"));
     }
+    if res.session_recovered {
+        out.push_str("session_recovered: true (stale session detected; retried with fresh session + handoff context)\n");
+    }
     if let Some(ref cid) = res.raw_cache_id {
         out.push_str(&format!(
             "tokens: raw={} -> summary={} | full log: ecollm raw {}\n",
             res.raw_tokens, res.summary_tokens, cid
         ));
     }
+    if !res.files_touched.is_empty() {
+        out.push_str("\nFiles touched:\n");
+        for f in &res.files_touched {
+            out.push_str("- ");
+            out.push_str(f);
+            out.push('\n');
+        }
+    }
+    if !res.errors.is_empty() {
+        out.push_str("\nErrors:\n");
+        for e in &res.errors {
+            out.push_str("- ");
+            out.push_str(e);
+            out.push('\n');
+        }
+    }
     if !res.changed_files.is_empty() {
         out.push_str(&format!("\nChanged files:\n{}\n", res.changed_files));
     }
     out.push_str(&format!("\nSummary:\n{}\n", res.summary));
     out
+}
+
+fn as_usize(v: &Value, key: &str) -> usize {
+    v.get(key).and_then(|x| x.as_u64()).unwrap_or(0) as usize
+}
+fn as_f64(v: &Value, key: &str) -> f64 {
+    v.get(key).and_then(|x| x.as_f64()).unwrap_or(0.0)
+}
+
+type TokenBundle = (usize, usize, usize, usize, usize);
+const ZERO_TOKENS: TokenBundle = (0, 0, 0, 0, 0);
+
+/// Reads the v2.5.1 nested schema: `{ "input", "output", "reasoning", "cache": { "read", "write" } }`.
+fn read_nested_tokens(v: &Value) -> Option<TokenBundle> {
+    let tokens = v.get("tokens")?;
+    if !tokens.is_object() {
+        return None;
+    }
+    let cache = tokens.get("cache");
+    Some((
+        as_usize(tokens, "input"),
+        as_usize(tokens, "output"),
+        as_usize(tokens, "reasoning"),
+        cache.map(|c| as_usize(c, "read")).unwrap_or(0),
+        cache.map(|c| as_usize(c, "write")).unwrap_or(0),
+    ))
+}
+
+/// Flat fallback (`inputTokens` / `input_tokens` / `cacheReadTokens` ...).
+fn read_flat_tokens(v: &Value) -> TokenBundle {
+    (
+        as_usize(v, "inputTokens").saturating_add(as_usize(v, "input_tokens")),
+        as_usize(v, "outputTokens").saturating_add(as_usize(v, "output_tokens")),
+        as_usize(v, "reasoningTokens").saturating_add(as_usize(v, "reasoning_tokens")),
+        as_usize(v, "cacheReadTokens")
+            .saturating_add(as_usize(v, "cache_read_tokens"))
+            .saturating_add(as_usize(v, "cacheRead")),
+        as_usize(v, "cacheWriteTokens")
+            .saturating_add(as_usize(v, "cache_write_tokens"))
+            .saturating_add(as_usize(v, "cacheWrite")),
+    )
+}
+
+fn read_tokens(v: &Value) -> TokenBundle {
+    read_nested_tokens(v).unwrap_or_else(|| read_flat_tokens(v))
+}
+
+pub fn parse_opencode_stats_json(raw: &str) -> OpenCodeTodayStats {
+    let mut out = OpenCodeTodayStats::default();
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return out;
+    };
+
+    let totals = val.get("totals").unwrap_or(&val);
+
+    out.sessions = as_usize(totals, "sessions").max(as_usize(&val, "sessions"));
+    out.prompts = as_usize(totals, "prompts").max(as_usize(&val, "prompts"));
+    out.steps = as_usize(totals, "steps").max(as_usize(&val, "steps"));
+
+    // Top-level v2.5.1 `tokens` object, or flat keys as a fallback.
+    let nested = read_nested_tokens(totals).or_else(|| read_nested_tokens(&val));
+    let flat = {
+        let a = read_flat_tokens(totals);
+        if a != ZERO_TOKENS {
+            a
+        } else {
+            read_flat_tokens(&val)
+        }
+    };
+    let (input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens) =
+        nested.unwrap_or(flat);
+    let has_top_tokens = nested.is_some() || flat != ZERO_TOKENS;
+
+    out.input_tokens = input_tokens;
+    out.output_tokens = output_tokens;
+    out.reasoning_tokens = reasoning_tokens;
+    out.cache_read_tokens = cache_read_tokens;
+    out.cache_write_tokens = cache_write_tokens;
+    out.cost = if totals.get("cost").is_some() {
+        as_f64(totals, "cost")
+    } else {
+        as_f64(&val, "cost")
+    };
+
+    if let Some(models) = val.get("models").and_then(|m| m.as_array()) {
+        for m in models {
+            let model = m.get("model");
+            let id = model
+                .and_then(|x| x.get("id"))
+                .or_else(|| m.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let provider_id = model
+                .and_then(|x| x.get("providerID").or_else(|| x.get("providerId")))
+                .or_else(|| m.get("providerID").or_else(|| m.get("providerId")))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let (mi, mo, mr, mcr, _mcw) = read_tokens(m);
+            let usage = OpenCodeModelUsage {
+                id,
+                provider_id,
+                steps: as_usize(m, "steps"),
+                input_tokens: mi,
+                output_tokens: mo,
+                reasoning_tokens: mr,
+                cache_read_tokens: mcr,
+                cost: as_f64(m, "cost"),
+            };
+            // If the report has no top-level token totals, accumulate from models.
+            if !has_top_tokens {
+                out.input_tokens = out.input_tokens.saturating_add(usage.input_tokens);
+                out.output_tokens = out.output_tokens.saturating_add(usage.output_tokens);
+                out.reasoning_tokens = out.reasoning_tokens.saturating_add(usage.reasoning_tokens);
+                out.cache_read_tokens = out.cache_read_tokens.saturating_add(usage.cache_read_tokens);
+                out.cost += usage.cost;
+            }
+            out.models.push(usage);
+        }
+        if out.steps == 0 {
+            out.steps = out.models.iter().map(|m| m.steps).sum();
+        }
+    }
+
+    out.total_active_tokens = out
+        .input_tokens
+        .saturating_add(out.output_tokens)
+        .saturating_add(out.reasoning_tokens);
+    out.available = true;
+    out
+}
+
+pub fn fetch_today_stats(cfg: &Config) -> OpenCodeTodayStats {
+    let Some(detected) = detect_opencode(cfg) else {
+        return OpenCodeTodayStats::default();
+    };
+    let args = vec![
+        "stats".to_string(),
+        "--days".to_string(),
+        "0".to_string(),
+        "--cost".to_string(),
+        "--models".to_string(),
+        "--json".to_string(),
+    ];
+    let output = build_opencode_command(&detected.path, &args).output();
+    let Ok(out) = output else {
+        return OpenCodeTodayStats::default();
+    };
+    if !out.status.success() {
+        return OpenCodeTodayStats::default();
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return OpenCodeTodayStats::default();
+    }
+    parse_opencode_stats_json(trimmed)
 }
 
 #[cfg(test)]
@@ -758,9 +1361,12 @@ mod tests {
             continue_session: Some(true),
             new_session: false,
             worktree: Some("feat-x".to_string()),
-            archived: None,
+            archived: Some(true),
             fork: true,
             files: vec!["src/main.rs".to_string()],
+            context: None,
+            constraints: Vec::new(),
+            expected_outputs: Vec::new(),
         };
 
         let (args, transport) = build_run_args(&opts, &cfg, Path::new("."), 2, Some("ses_1"));
@@ -791,6 +1397,9 @@ mod tests {
             archived: None,
             fork: false,
             files: vec![],
+            context: None,
+            constraints: Vec::new(),
+            expected_outputs: Vec::new(),
         };
         let (args, transport) = build_run_args(&opts, &cfg, Path::new("."), 1, None);
         assert_eq!(transport, "v1-headless");
@@ -820,5 +1429,143 @@ mod tests {
             Some("ses_xyz")
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_opencode_stats_json() {
+        // Actual `opencode stats --days 0 --cost --models --json` (v2.5.1) shape.
+        let raw = r#"{
+  "sessions": 3,
+  "prompts": 12,
+  "steps": 44,
+  "cost": 1.2345,
+  "tokens": {
+    "input": 120000,
+    "output": 45000,
+    "reasoning": 8000,
+    "cache": { "read": 30000, "write": 5000 }
+  },
+  "models": [
+    {
+      "model": { "id": "claude-sonnet-4", "providerID": "anthropic" },
+      "steps": 30,
+      "cost": 0.9,
+      "tokens": {
+        "input": 100000,
+        "output": 35000,
+        "reasoning": 5000,
+        "cache": { "read": 20000, "write": 3000 }
+      }
+    },
+    {
+      "model": { "id": "gpt-5-mini", "providerID": "openai" },
+      "steps": 14,
+      "cost": 0.3345,
+      "tokens": {
+        "input": 20000,
+        "output": 10000,
+        "reasoning": 3000,
+        "cache": { "read": 10000, "write": 2000 }
+      }
+    }
+  ]
+}"#;
+
+        let stats = parse_opencode_stats_json(raw);
+        assert!(stats.available);
+        assert_eq!(stats.sessions, 3);
+        assert_eq!(stats.prompts, 12);
+        assert_eq!(stats.steps, 44);
+        assert_eq!(stats.input_tokens, 120000);
+        assert_eq!(stats.output_tokens, 45000);
+        assert_eq!(stats.reasoning_tokens, 8000);
+        assert_eq!(stats.cache_read_tokens, 30000);
+        assert_eq!(stats.cache_write_tokens, 5000);
+        assert_eq!(stats.total_active_tokens, 173000);
+        assert!((stats.cost - 1.2345).abs() < 0.0001);
+        assert_eq!(stats.models.len(), 2);
+        assert_eq!(stats.models[0].id, "claude-sonnet-4");
+        assert_eq!(stats.models[0].provider_id, "anthropic");
+        assert_eq!(stats.models[0].input_tokens, 100000);
+        assert_eq!(stats.models[0].cache_read_tokens, 20000);
+        assert_eq!(stats.models[1].output_tokens, 10000);
+    }
+
+    #[test]
+    fn parses_ndjson_tool_calls_files_and_errors() {
+        let raw = r#"{"type":"step_start","sessionID":"ses_tool1"}
+{"type":"tool_use","sessionID":"ses_tool1","part":{"type":"tool","tool":"read","state":{"status":"completed","input":{"filePath":"src/main.rs"}}}}
+{"type":"tool_use","sessionID":"ses_tool1","part":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"cargo test -q"}}}}
+{"type":"tool_use","sessionID":"ses_tool1","part":{"type":"tool","tool":"edit","state":{"status":"error","input":{"filePath":"src/lib.rs"},"error":{"message":"oldString not found"}}}}
+{"type":"text","sessionID":"ses_tool1","part":{"type":"text","text":"Done with fixes."}}
+{"type":"error","sessionID":"ses_tool1","error":{"message":"rate limit warning"}}"#;
+
+        let parsed = parse_ndjson_events_detailed(raw);
+        assert_eq!(parsed.session_id.as_deref(), Some("ses_tool1"));
+        assert!(parsed.text.contains("Done with fixes."));
+        assert!(parsed.files_touched.iter().any(|f| f == "src/main.rs"));
+        assert!(parsed.files_touched.iter().any(|f| f == "src/lib.rs"));
+        assert!(parsed.commands_run.iter().any(|c| c.contains("cargo test")));
+        assert!(parsed.tool_actions.iter().any(|a| a.contains("read") && a.contains("src/main.rs")));
+        assert!(parsed.tool_actions.iter().any(|a| a.contains("bash") && a.contains("cargo test")));
+        assert!(parsed.errors.iter().any(|e| e.contains("oldString not found")));
+        assert!(parsed.errors.iter().any(|e| e.contains("rate limit warning")));
+    }
+
+    #[test]
+    fn preserves_head_and_tail_with_section_index() {
+        let mut text = String::from("# Intro\nThis is the beginning.\n\n");
+        for i in 0..80 {
+            text.push_str(&format!("middle line {i} filler content to grow the body\n"));
+        }
+        text.push_str("\n## Middle Section\nMore details here.\n\n");
+        for i in 0..80 {
+            text.push_str(&format!("more middle {i} filler\n"));
+        }
+        text.push_str("\n**Final Notes**\nTail conclusion stays visible.\n");
+
+        let out = preserve_summary_with_index(&text, 600);
+        assert!(out.starts_with("# Intro"));
+        assert!(out.contains("Tail conclusion stays visible."));
+        assert!(out.contains("chars omitted"));
+        assert!(out.contains("sections:"));
+        assert!(out.contains("full log: ecollm raw <id>"));
+        // section index should mention the middle section heading
+        assert!(out.contains("Middle Section") || out.contains("Final Notes"));
+        // shorter than original
+        assert!(out.chars().count() < text.chars().count());
+    }
+
+    #[test]
+    fn builds_readable_cache_log_without_losing_data() {
+        let summary = "Assistant said hello.";
+        let raw = r#"{"type":"text","part":{"text":"Assistant said hello."}}"#;
+        let actions = vec!["read: src/main.rs [completed]".to_string()];
+        let errors = vec!["edit: oldString not found".to_string()];
+        let git = "status:\n M src/main.rs\n\ndiff --stat:\n src/main.rs | 2 +-";
+
+        let log = build_readable_cache_log(summary, raw, &actions, &errors, git);
+        assert!(log.contains("=== SUMMARY / ASSISTANT OUTPUT ==="));
+        assert!(log.contains("Assistant said hello."));
+        assert!(log.contains("=== TOOL ACTIONS ==="));
+        assert!(log.contains("read: src/main.rs [completed]"));
+        assert!(log.contains("=== ERRORS ==="));
+        assert!(log.contains("oldString not found"));
+        assert!(log.contains("=== GIT STATUS & DIFF STAT ==="));
+        assert!(log.contains("M src/main.rs"));
+        assert!(log.contains("diff --stat:"));
+        assert!(log.contains("=== RAW OUTPUT / NDJSON ==="));
+        assert!(log.contains(raw));
+    }
+
+    #[test]
+    fn detects_stale_session_error_for_recovery() {
+        assert!(is_stale_session_error("Error: session ses_abc not found"));
+        assert!(is_stale_session_error("Session ID is invalid or does not exist"));
+        assert!(is_stale_session_error("unknown session: ses_123"));
+        assert!(is_stale_session_error("No such session"));
+        assert!(!is_stale_session_error("compilation error: missing semicolon"));
+        assert!(!is_stale_session_error("not found: file.rs"));
+        assert!(!is_stale_session_error(""));
     }
 }

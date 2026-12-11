@@ -38,7 +38,11 @@ pub struct OpenCodeConfig {
     pub auto_approve: bool,
     pub continue_session: bool,
     pub archived: bool,
+    pub enforce_delegation: bool,
+    pub direct_edit_limit: usize,
     pub max_summary_chars: usize,
+    pub handoff_max_entries: usize,
+    pub inject_handoff_context: bool,
 }
 
 impl Default for OpenCodeConfig {
@@ -53,8 +57,12 @@ impl Default for OpenCodeConfig {
             agent: None,
             auto_approve: true,
             continue_session: true,
-            archived: true,
-            max_summary_chars: 3_500,
+            archived: false,
+            enforce_delegation: true,
+            direct_edit_limit: 0,
+            max_summary_chars: 12_000,
+            handoff_max_entries: 8,
+            inject_handoff_context: true,
         }
     }
 }
@@ -65,6 +73,10 @@ pub struct Config {
     pub profile: Profile,
     pub context_budget_tokens: usize,
     pub savings_notice_step_tokens: usize,
+    pub daily_quota_tokens: usize,
+    pub opencode_daily_quota_tokens: usize,
+    pub agy_window_hours: u64,
+    pub oc_window_hours: u64,
     pub max_cache_files: usize,
     pub max_cache_bytes: u64,
     pub bypass_commands: Vec<String>,
@@ -77,6 +89,10 @@ impl Default for Config {
             profile: Profile::Balanced,
             context_budget_tokens: 128_000,
             savings_notice_step_tokens: 2_000,
+            daily_quota_tokens: 500_000,
+            opencode_daily_quota_tokens: 0,
+            agy_window_hours: 5,
+            oc_window_hours: 5,
             max_cache_files: 100,
             max_cache_bytes: 20_971_520,
             bypass_commands: Vec::new(),
@@ -160,6 +176,10 @@ mod tests {
         assert_eq!(cfg.profile, Profile::Balanced);
         assert_eq!(cfg.context_budget_tokens, 128_000);
         assert_eq!(cfg.savings_notice_step_tokens, 2_000);
+        assert_eq!(cfg.daily_quota_tokens, 500_000);
+        assert_eq!(cfg.opencode_daily_quota_tokens, 0);
+        assert_eq!(cfg.agy_window_hours, 5);
+        assert_eq!(cfg.oc_window_hours, 5);
         assert_eq!(cfg.max_cache_files, 100);
         assert_eq!(cfg.max_cache_bytes, 20_971_520);
     }
