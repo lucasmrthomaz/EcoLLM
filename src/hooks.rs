@@ -96,6 +96,46 @@ fn is_exempt_edit_path(path_str: &str) -> bool {
         || norm.ends_with("/.gemini/config")
 }
 
+pub(crate) fn estimate_direct_edit_lines(tool_name: &str, args: &Value) -> Option<usize> {
+    if tool_name == "write_file" {
+        return args
+            .get("Content")
+            .and_then(|v| v.as_str())
+            .map(|s| s.lines().count().max(1));
+    }
+    if tool_name == "edit_file" {
+        if let Some(edits) = args.get("Edits").and_then(|v| v.as_array()) {
+            let mut total = 0usize;
+            for item in edits {
+                let t = item
+                    .get("Target")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0);
+                let r = item
+                    .get("Replacement")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0);
+                total += t.max(r).max(1);
+            }
+            return Some(total);
+        }
+        let target_lines = args
+            .get("Target")
+            .and_then(|v| v.as_str())
+            .map(|s| s.lines().count());
+        let repl_lines = args
+            .get("Replacement")
+            .and_then(|v| v.as_str())
+            .map(|s| s.lines().count());
+        if target_lines.is_some() || repl_lines.is_some() {
+            return Some(target_lines.unwrap_or(0).max(repl_lines.unwrap_or(0)).max(1));
+        }
+    }
+    None
+}
+
 pub fn run_pre_tool() -> i32 {
     let mut stdin_buf = String::new();
     if io::stdin().read_to_string(&mut stdin_buf).is_err() {
@@ -139,12 +179,26 @@ pub(crate) fn handle_pre_tool_payload(
             && cfg.opencode.enforce_delegation
             && opencode::has_opencode_binary(cfg)
         {
+            // Auto-fallback when OpenCode is in active 429/quota cooldown
+            if opencode::quota_guard::active_cooldown(data_dir).is_some() {
+                return allow_only;
+            }
             let target_path = tool_call
                 .args
                 .get("Path")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if !is_exempt_edit_path(target_path) {
+                // Smart threshold: allow trivial single-file edits directly when configured
+                if cfg.opencode.direct_edit_max_lines > 0 {
+                    if let Some(lines) =
+                        estimate_direct_edit_lines(&tool_call.name, &tool_call.args)
+                    {
+                        if lines <= cfg.opencode.direct_edit_max_lines {
+                            return allow_only;
+                        }
+                    }
+                }
                 let state_path = resolve_state_path(&input.artifact_directory_path, data_dir);
                 let mut all_states = load_all_states(&state_path);
                 let conv_key = if input.conversation_id.is_empty() {
@@ -403,7 +457,15 @@ pub(crate) fn handle_pre_invocation_payload(
     user_parts.push(fuel_msg);
 
     if cfg.opencode.enabled && opencode::has_opencode_binary(cfg) {
-        if !state.opencode_announced {
+        if let Some((_cd, rem_secs)) = opencode::quota_guard::active_cooldown(data_dir) {
+            let rem_label = metrics::format_duration_hm(rem_secs);
+            user_parts.push(format!(
+                "EcoLLM OpenCode: cooldown 429 ({rem_label} restante) · fallback direto Antigravity ativo"
+            ));
+            model_msgs.push(format!(
+                "OpenCode is in quota cooldown ({rem_label} remaining): Antigravity direct edits are automatically permitted until cooldown expires."
+            ));
+        } else if !state.opencode_announced {
             state.opencode_announced = true;
             user_parts.push(
                 "EcoLLM OpenCode Overlay: ON · delegating heavy execution to OpenCode".to_string(),
@@ -641,6 +703,58 @@ mod tests {
         }"#;
         let r_cfg = handle_pre_tool_payload(config_payload, &cfg, Path::new("ecollm"), &tmp);
         assert_eq!(r_cfg.decision, "allow");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pre_tool_allows_trivial_edits_and_429_cooldown_fallback() {
+        let tmp = env::temp_dir().join(format!("ecollm_hook_resilience_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_bin = tmp.join("fake_opencode.exe");
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(&fake_bin, "").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.opencode.enabled = true;
+        cfg.opencode.enforce_delegation = true;
+        cfg.opencode.direct_edit_limit = 0;
+        cfg.opencode.direct_edit_max_lines = 5;
+        cfg.opencode.binary_path = Some(fake_bin.to_string_lossy().to_string());
+
+        // Small 2-line edit should be allowed directly by smart threshold
+        let small_edit = r#"{
+            "conversationId": "c-res",
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": "d:/Projetos/EcoLLM/src/main.rs",
+                    "Target": "let a = 1;\nlet b = 2;",
+                    "Replacement": "let a = 10;\nlet b = 20;"
+                }
+            }
+        }"#;
+        let r_small = handle_pre_tool_payload(small_edit, &cfg, Path::new("ecollm"), &tmp);
+        assert_eq!(r_small.decision, "allow");
+
+        // Large 10-line write should be denied while OpenCode is healthy
+        let big_write = r#"{
+            "conversationId": "c-res",
+            "toolCall": {
+                "name": "write_file",
+                "args": {
+                    "Path": "d:/Projetos/EcoLLM/src/new.rs",
+                    "Content": "1\n2\n3\n4\n5\n6\n7\n8\n9\n10"
+                }
+            }
+        }"#;
+        let r_big = handle_pre_tool_payload(big_write, &cfg, Path::new("ecollm"), &tmp);
+        assert_eq!(r_big.decision, "deny");
+
+        // Once 429 cooldown is recorded, even big writes are automatically allowed
+        opencode::record_cooldown(&tmp, 120_000, "Free limit reached", None, Some(429)).unwrap();
+        let r_cd = handle_pre_tool_payload(big_write, &cfg, Path::new("ecollm"), &tmp);
+        assert_eq!(r_cd.decision, "allow");
 
         let _ = fs::remove_dir_all(&tmp);
     }

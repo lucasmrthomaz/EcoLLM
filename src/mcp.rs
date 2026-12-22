@@ -459,6 +459,27 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
                 cfg.opencode_daily_quota_tokens = v as usize;
                 modified = true;
             }
+            if let Some(v) = args
+                .get("set_direct_edit_max_lines")
+                .and_then(|v| v.as_u64())
+            {
+                cfg.opencode.direct_edit_max_lines = v as usize;
+                modified = true;
+            }
+            if args
+                .get("reset_cooldown")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let _ = opencode::clear_cooldown(&data_dir);
+            }
+            if args
+                .get("reset_windows")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(metrics::quota_windows_path(&data_dir));
+            }
 
             if modified {
                 if let Err(e) = save_config(&data_dir, &cfg) {

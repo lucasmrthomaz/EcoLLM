@@ -431,6 +431,74 @@ pub fn delegate_task(opts: &DelegateOptions) -> Result<DelegateResult, String> {
         }
     }
 
+    // Circuit-breaker & fallback model chain on 429 / quota errors
+    let mut active_model = crate::opencode::router::resolve_model_for_complexity(&run_opts, &cfg)
+        .map(|s| s.to_string());
+    if exit_code != 0 {
+        if let Some((mut retry_ms, mut reason, mut status_code)) =
+            crate::opencode::quota_guard::detect_quota_error(&raw, &parsed.errors)
+        {
+            let mut recovered_via_fallback = false;
+            for fb_model in &cfg.opencode.fallback_models {
+                let fb = fb_model.trim();
+                if fb.is_empty() || active_model.as_deref() == Some(fb) {
+                    continue;
+                }
+                let mut fb_opts = run_opts.clone();
+                fb_opts.model = Some(fb.to_string());
+                let (fb_args, _) = build_run_args(
+                    &fb_opts,
+                    &cfg,
+                    &work_dir,
+                    major_version,
+                    if session_recovered { None } else { saved_sid },
+                );
+                let fb_start = Instant::now();
+                let mut fb_cmd = build_opencode_command(&detected.path, &fb_args);
+                fb_cmd.current_dir(&work_dir);
+                if let Ok(fb_out) = fb_cmd.output() {
+                    duration_ms += fb_start.elapsed().as_millis() as u64;
+                    exit_code = fb_out.status.code().unwrap_or(1);
+                    let fb_stdout = String::from_utf8_lossy(&fb_out.stdout).into_owned();
+                    let fb_stderr = String::from_utf8_lossy(&fb_out.stderr).into_owned();
+                    raw = if fb_stderr.trim().is_empty() {
+                        fb_stdout
+                    } else if fb_stdout.trim().is_empty() {
+                        fb_stderr
+                    } else {
+                        format!("{}\n{}", fb_stdout.trim_end(), fb_stderr.trim_end())
+                    };
+                    parsed = parse_ndjson_events_detailed(&raw);
+                    active_model = Some(fb.to_string());
+                    if exit_code == 0 {
+                        recovered_via_fallback = true;
+                        break;
+                    }
+                    if let Some((r_ms, r_msg, r_code)) =
+                        crate::opencode::quota_guard::detect_quota_error(&raw, &parsed.errors)
+                    {
+                        retry_ms = r_ms;
+                        reason = r_msg;
+                        status_code = r_code;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if !recovered_via_fallback {
+                let _ = crate::opencode::quota_guard::record_cooldown(
+                    &data_dir,
+                    retry_ms,
+                    &reason,
+                    active_model.clone(),
+                    status_code,
+                );
+            }
+        }
+    } else {
+        let _ = crate::opencode::quota_guard::clear_cooldown(&data_dir);
+    }
+
     if let Some(ref sid) = parsed.session_id {
         save_session(&data_dir, &work_dir, sid);
     }

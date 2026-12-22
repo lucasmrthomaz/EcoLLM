@@ -196,7 +196,15 @@ enum OpenCodeAction {
         enforce_delegation: Option<bool>,
         #[arg(long)]
         direct_edit_limit: Option<usize>,
+        /// Max lines allowed for direct Antigravity edits without delegating (0 = strict)
+        #[arg(long)]
+        direct_edit_max_lines: Option<usize>,
+        /// Comma-separated fallback models tried automatically on 429/quota errors
+        #[arg(long)]
+        fallback_models: Option<String>,
     },
+    /// Clear any active 429/quota cooldown for the OpenCode overlay
+    ResetCooldown,
     /// Inspect or clear the workspace handoff ledger
     Handoff {
         /// Delete the persisted ledger for the workspace
@@ -461,6 +469,8 @@ fn main() {
                     archived,
                     enforce_delegation,
                     direct_edit_limit,
+                    direct_edit_max_lines,
+                    fallback_models,
                 } => {
                     let mut cfg = load_config(&data_dir);
                     if let Some(m) = model {
@@ -493,6 +503,16 @@ fn main() {
                     if let Some(lim) = direct_edit_limit {
                         cfg.opencode.direct_edit_limit = lim;
                     }
+                    if let Some(max_lines) = direct_edit_max_lines {
+                        cfg.opencode.direct_edit_max_lines = max_lines;
+                    }
+                    if let Some(fb) = fallback_models {
+                        cfg.opencode.fallback_models = fb
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
                     if let Err(e) = save_config(&data_dir, &cfg) {
                         eprintln!("ecollm: failed to save config: {e}");
                         return;
@@ -502,6 +522,13 @@ fn main() {
                         serde_json::to_string_pretty(&cfg.opencode)
                             .unwrap_or_else(|_| "{}".to_string())
                     );
+                    0
+                }
+                OpenCodeAction::ResetCooldown => {
+                    match opencode::clear_cooldown(&data_dir) {
+                        Ok(()) => println!("OpenCode cooldown cleared."),
+                        Err(e) => eprintln!("ecollm: failed to clear cooldown: {e}"),
+                    }
                     0
                 }
                 OpenCodeAction::Handoff { clear, dir } => {
