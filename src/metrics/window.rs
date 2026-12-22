@@ -1,0 +1,157 @@
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct QuotaWindows {
+    pub agy_window_start: Option<String>,
+    pub oc_window_start: Option<String>,
+}
+
+pub fn quota_windows_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("quota_windows.json")
+}
+
+pub(crate) fn load_quota_windows(data_dir: &Path) -> QuotaWindows {
+    fs::read_to_string(quota_windows_path(data_dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_quota_windows(data_dir: &Path, windows: &QuotaWindows) -> io::Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let json = serde_json::to_string_pretty(windows)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    fs::write(quota_windows_path(data_dir), json)
+}
+
+pub fn parse_window_start(start: &Option<String>) -> Option<DateTime<Utc>> {
+    start
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}
+
+pub fn window_remaining_secs(
+    start: &Option<String>,
+    hours: u64,
+    now: DateTime<Utc>,
+) -> Option<u64> {
+    let start = parse_window_start(start)?;
+    let end = start + Duration::hours(hours as i64);
+    Some((end - now).num_seconds().max(0) as u64)
+}
+
+fn update_window(
+    start_field: &mut Option<String>,
+    used: usize,
+    hours: u64,
+    now: DateTime<Utc>,
+    observed_first_event: Option<DateTime<Utc>>,
+    dirty: &mut bool,
+) -> Option<u64> {
+    let window_dur = Duration::hours(hours.max(1) as i64);
+    let cutoff = now - window_dur;
+
+    // Filter observed first event so it falls within the active rolling window.
+    let valid_first = observed_first_event.filter(|ts| *ts >= cutoff && *ts <= now);
+
+    if used > 0 {
+        let expired = match parse_window_start(start_field) {
+            None => true,
+            Some(start) => now >= start + window_dur,
+        };
+        if expired {
+            let anchor = valid_first.unwrap_or(now);
+            *start_field = Some(anchor.to_rfc3339());
+            *dirty = true;
+        } else if let (Some(current_start), Some(first_ev)) =
+            (parse_window_start(start_field), valid_first)
+        {
+            // If we discovered an earlier real event inside the active window, align to it.
+            if first_ev < current_start {
+                *start_field = Some(first_ev.to_rfc3339());
+                *dirty = true;
+            }
+        }
+    }
+    window_remaining_secs(start_field, hours, now)
+}
+
+/// Starts (or resets) 5-hour-style rolling windows when usage is present and
+/// returns the remaining seconds for Antigravity and OpenCode respectively.
+#[allow(dead_code)]
+pub fn update_and_get_window_resets(
+    data_dir: &Path,
+    agy_used: usize,
+    oc_used: usize,
+    agy_hours: u64,
+    oc_hours: u64,
+) -> (Option<u64>, Option<u64>) {
+    let (agy, oc, _, _) = update_and_get_window_resets_detailed(
+        data_dir,
+        agy_used,
+        oc_used,
+        agy_hours,
+        oc_hours,
+        None,
+        None,
+    );
+    (agy, oc)
+}
+
+pub fn update_and_get_window_resets_detailed(
+    data_dir: &Path,
+    agy_used: usize,
+    oc_used: usize,
+    agy_hours: u64,
+    oc_hours: u64,
+    agy_first_event: Option<DateTime<Utc>>,
+    oc_first_event: Option<DateTime<Utc>>,
+) -> (Option<u64>, Option<u64>, Option<String>, Option<String>) {
+    let mut windows = load_quota_windows(data_dir);
+    let now = Utc::now();
+    let mut dirty = false;
+
+    let agy_resets = update_window(
+        &mut windows.agy_window_start,
+        agy_used,
+        agy_hours,
+        now,
+        agy_first_event,
+        &mut dirty,
+    );
+    let oc_resets = update_window(
+        &mut windows.oc_window_start,
+        oc_used,
+        oc_hours,
+        now,
+        oc_first_event,
+        &mut dirty,
+    );
+
+    if dirty {
+        let _ = save_quota_windows(data_dir, &windows);
+    }
+
+    (
+        agy_resets,
+        oc_resets,
+        windows.agy_window_start,
+        windows.oc_window_start,
+    )
+}
+
+/// Formats seconds as a compact duration such as `"4h 12m"` or `"45m"`.
+pub fn format_duration_hm(secs: u64) -> String {
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
