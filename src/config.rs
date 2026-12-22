@@ -78,6 +78,7 @@ pub struct Config {
     pub context_budget_tokens: usize,
     pub savings_notice_step_tokens: usize,
     pub daily_quota_tokens: usize,
+    pub agy_quota_calibrated: bool,
     pub opencode_daily_quota_tokens: usize,
     pub agy_window_hours: u64,
     pub oc_window_hours: u64,
@@ -94,6 +95,7 @@ impl Default for Config {
             context_budget_tokens: 128_000,
             savings_notice_step_tokens: 2_000,
             daily_quota_tokens: 500_000,
+            agy_quota_calibrated: false,
             opencode_daily_quota_tokens: 0,
             agy_window_hours: 5,
             oc_window_hours: 5,
@@ -116,6 +118,14 @@ pub fn resolve_data_dir() -> PathBuf {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
+        }
+    }
+
+    // Prefer the Antigravity plugin data directory when present so CLI, IDE
+    // extension, hooks, and MCP server all share a single state directory.
+    if let Some(plugin_dir) = resolve_antigravity_plugin_data_dir() {
+        if plugin_dir.is_dir() {
+            return plugin_dir;
         }
     }
 
@@ -148,6 +158,42 @@ pub fn resolve_data_dir() -> PathBuf {
     }
 
     PathBuf::from(".ecollm")
+}
+
+/// Returns the standard Antigravity plugin data directory for EcoLLM using
+/// portable environment variables (`USERPROFILE` on Windows, `HOME` on POSIX).
+pub fn resolve_antigravity_plugin_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Ok(up) = env::var("USERPROFILE") {
+            let trimmed = up.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join(".gemini")
+                        .join("antigravity")
+                        .join("plugin_data")
+                        .join("ecollm"),
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join(".gemini")
+                        .join("antigravity")
+                        .join("plugin_data")
+                        .join("ecollm"),
+                );
+            }
+        }
+    }
+    None
 }
 
 pub fn config_path(data_dir: &Path) -> PathBuf {

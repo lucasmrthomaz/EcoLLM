@@ -228,10 +228,21 @@ fn update_cached_conversation(
     dirty
 }
 
+#[allow(dead_code)]
 pub fn scan_brain_dir_window(
     brain_dir: &Path,
     data_dir: &Path,
     window_hours: u64,
+    now: DateTime<Utc>,
+) -> TranscriptWindowSummary {
+    scan_brain_dir_window_since(brain_dir, data_dir, window_hours, None, now)
+}
+
+pub fn scan_brain_dir_window_since(
+    brain_dir: &Path,
+    data_dir: &Path,
+    window_hours: u64,
+    window_start_override: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> TranscriptWindowSummary {
     let Ok(entries) = fs::read_dir(brain_dir) else {
@@ -239,7 +250,8 @@ pub fn scan_brain_dir_window(
     };
 
     let today_local = Local::now().date_naive();
-    let window_cutoff = now - Duration::hours(window_hours.max(1) as i64);
+    let window_cutoff =
+        window_start_override.unwrap_or_else(|| now - Duration::hours(window_hours.max(1) as i64));
     let retention_cutoff = now - Duration::hours((window_hours.max(1) * 2).max(48) as i64);
 
     let mut cache = load_cache(data_dir);
@@ -348,10 +360,18 @@ pub fn scan_antigravity_transcripts_window(
     data_dir: &Path,
     window_hours: u64,
 ) -> TranscriptWindowSummary {
+    scan_antigravity_transcripts_window_since(data_dir, window_hours, None)
+}
+
+pub fn scan_antigravity_transcripts_window_since(
+    data_dir: &Path,
+    window_hours: u64,
+    window_start_override: Option<DateTime<Utc>>,
+) -> TranscriptWindowSummary {
     let Some(base) = antigravity_brain_dir() else {
         return TranscriptWindowSummary::default();
     };
-    scan_brain_dir_window(&base, data_dir, window_hours, Utc::now())
+    scan_brain_dir_window_since(&base, data_dir, window_hours, window_start_override, Utc::now())
 }
 
 /// Backward-compatible wrapper returning `(conversations_today, active_tokens_today)`

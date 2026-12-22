@@ -97,6 +97,7 @@ export type OpenCodeHealthSnapshot = {
 
 export type GaugeSnapshot = {
   daily_quota_tokens: number;
+  agy_quota_calibrated?: boolean;
   antigravity_transcript_tokens_today: number;
   antigravity_conversations_today: number;
   today_antigravity_used_tokens: number;
@@ -141,6 +142,9 @@ export type CockpitPatch = {
   set_opencode_enabled?: boolean;
   set_daily_quota_tokens?: number;
   set_opencode_daily_quota_tokens?: number;
+  set_agy_preset?: "tokens" | "free" | "pro" | "ultra";
+  calibrate_agy_remaining_pct?: number;
+  calibrate_agy_resets_in?: string;
   set_direct_edit_max_lines?: number;
   reset_cooldown?: boolean;
   reset_windows?: boolean;
@@ -171,7 +175,7 @@ export function fmtPct(n: number | null | undefined, digits = 0): string {
 function zoneColor(zone: string): string {
   if (zone === "red") return "#ef4444";
   if (zone === "amber") return "#f59e0b";
-  if (zone === "free") return "#14b8a6";
+  if (zone === "free" || zone === "tokens") return "#14b8a6";
   return "#10b981";
 }
 
@@ -356,6 +360,31 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
     </div>
 
     <div id="tab-controls" class="tab-pane" hidden>
+      <section class="card-block" style="margin-bottom:10px">
+        <div class="block-title">Calibrar Antigravity com "View Usage" da IDE</div>
+        <div class="settings" style="margin-top:6px">
+          <label class="field">% restante na IDE (5h)
+            <input id="calRemaining" type="number" min="0" max="100" step="1" placeholder="ex.: 82" />
+          </label>
+          <label class="field">Renova em (IDE)
+            <input id="calResetsIn" type="text" placeholder="ex.: 4h 7m" />
+          </label>
+          <div class="field actions">
+            <span>Sincronizar</span>
+            <div class="row wrap">
+              <button id="calibrateBtn" class="primary" type="button">Calibrar agora</button>
+            </div>
+          </div>
+        </div>
+        <div class="row wrap" style="margin-top:8px; gap:6px">
+          <span class="muted" style="font-size:10px; align-self:center">Presets rápidos:</span>
+          <button class="preset-btn" data-preset="tokens" type="button">Só tokens (0)</button>
+          <button class="preset-btn" data-preset="free" type="button">Free (~1.5M)</button>
+          <button class="preset-btn" data-preset="pro" type="button">AI Pro (~5.5M)</button>
+          <button class="preset-btn" data-preset="ultra" type="button">AI Ultra (~20M)</button>
+        </div>
+      </section>
+
       <section class="settings">
         <label class="field">Perfil
           <select id="profileSelect">
@@ -370,8 +399,8 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
             <option value="false">OFF</option>
           </select>
         </label>
-        <label class="field">Quota AGY
-          <input id="quotaAgy" type="number" min="1000" step="1000" />
+        <label class="field">Quota AGY (0 = só tokens)
+          <input id="quotaAgy" type="number" min="0" step="50000" />
         </label>
         <label class="field">Quota OC (0 = Free)
           <input id="quotaOc" type="number" min="0" step="1000" />
@@ -428,6 +457,10 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
   const ocSelect = byId<HTMLSelectElement>("ocSelect")!;
   const quotaAgy = byId<HTMLInputElement>("quotaAgy")!;
   const quotaOc = byId<HTMLInputElement>("quotaOc")!;
+  const calRemaining = byId<HTMLInputElement>("calRemaining")!;
+  const calResetsIn = byId<HTMLInputElement>("calResetsIn")!;
+  const calibrateBtn = byId<HTMLButtonElement>("calibrateBtn")!;
+  const presetBtns = Array.from(root.querySelectorAll<HTMLButtonElement>(".preset-btn"));
   const applyBtn = byId<HTMLButtonElement>("applyBtn")!;
   const resetCdBtn = byId<HTMLButtonElement>("resetCdBtn")!;
   const resetWinBtn = byId<HTMLButtonElement>("resetWinBtn")!;
@@ -475,6 +508,7 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
     }
     if (!s) return;
 
+    const agyTokensMode = s.daily_quota_tokens === 0 || s.zone === "tokens";
     const agyColor = zoneColor(s.zone);
     const ocColor = zoneColor(s.opencode_zone);
     const health = s.opencode_health;
@@ -482,12 +516,16 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
     // Chip header
     if (chip && chipArc && chipNeedle && chipLabel) {
       chip.style.setProperty("--chip-color", agyColor);
-      setArc(chipArc, s.used_percent, 10, agyColor);
-      setNeedle(chipNeedle, s.used_percent);
+      const chipPct = agyTokensMode ? (s.today_antigravity_used_tokens > 0 ? 35 : 0) : s.used_percent;
+      setArc(chipArc, chipPct, 10, agyColor);
+      setNeedle(chipNeedle, chipPct);
       const ocTag = health?.in_cooldown
         ? `OC 429 (${health.cooldown_remaining_label ?? "?"})`
         : `OC ${Math.round(s.opencode_offload_percent)}%`;
-      chipLabel.textContent = `AGY ${Math.round(s.remaining_percent)}% · ${ocTag} · +${fmtTokens(s.today_saved_tokens)}`;
+      const agyChipTxt = agyTokensMode
+        ? `AGY ${fmtTokens(s.window?.agy_window_tokens ?? s.today_antigravity_used_tokens)}`
+        : `AGY ${Math.round(s.remaining_percent)}%`;
+      chipLabel.textContent = `${agyChipTxt} · ${ocTag} · +${fmtTokens(s.today_saved_tokens)}`;
     }
 
     // Header pills
@@ -495,12 +533,15 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
       const el = byId(id);
       if (el) el.textContent = text;
     };
-    setText("zonePill", s.zone);
+    setText("zonePill", agyTokensMode ? "tokens" : s.zone);
     setText("profilePill", `perfil: ${s.profile}`);
-    setText(
-      "telemetryPill",
-      s.window?.agy_exact_telemetry ? "telemetria: exata" : "telemetria: estimada",
-    );
+    const tokTag = s.window?.agy_exact_telemetry ? "tokens: exatos" : "tokens: est.";
+    const quotaTag = agyTokensMode
+      ? "modo: tokens"
+      : s.agy_quota_calibrated
+        ? "cota: calibrada"
+        : "cota: estimada";
+    setText("telemetryPill", `${tokTag} · ${quotaTag}`);
     const hStatus = health?.in_cooldown
       ? `OC: 429 (${health.cooldown_remaining_label ?? "?"})`
       : `OC: ${health?.status ?? (s.opencode_enabled ? "ok" : "off")}`;
@@ -515,19 +556,40 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
     }
 
     // Antigravity gauge
-    setText("agyZonePill", s.zone);
+    setText("agyZonePill", agyTokensMode ? "tokens" : s.zone);
     setText(
       "agySub",
       `janela ${s.agy_window_hours ?? 5}h · ${s.agy_resets_in ? `renova em ${s.agy_resets_in}` : "aguardando uso"}`,
     );
-    setArc(root.querySelector<SVGPathElement>("#agyArc")!, s.used_percent, 90, agyColor);
-    setNeedle(root.querySelector<SVGGElement>("#agyNeedle")!, s.used_percent);
+    const agyGaugePct = agyTokensMode
+      ? s.today_antigravity_used_tokens > 0
+        ? 35
+        : 0
+      : s.used_percent;
+    setArc(root.querySelector<SVGPathElement>("#agyArc")!, agyGaugePct, 90, agyColor);
+    setNeedle(root.querySelector<SVGGElement>("#agyNeedle")!, agyGaugePct);
+    const ghostEl = root.querySelector<SVGGElement>("#agyGhost");
+    if (ghostEl) ghostEl.style.display = agyTokensMode ? "none" : "";
     setGhostDot(root.querySelector<SVGCircleElement>("#agyGhostDot")!, s.without_ecollm_percent);
-    setText("agyRemain", fmtPct(s.remaining_percent, 0));
-    setText(
-      "agyResetLabel",
-      s.agy_resets_in ? `restante · renova ${s.agy_resets_in}` : "quota restante",
-    );
+    if (agyTokensMode) {
+      setText(
+        "agyRemain",
+        fmtTokens(s.window?.agy_window_tokens ?? s.today_antigravity_used_tokens),
+      );
+      setText(
+        "agyResetLabel",
+        s.agy_resets_in ? `ativos na janela · renova ${s.agy_resets_in}` : "ativos na janela (sem teto)",
+      );
+    } else {
+      setText("agyRemain", fmtPct(s.remaining_percent, 0));
+      const calLabel = s.agy_quota_calibrated ? "calibrado" : "estimado · calibre em Controles";
+      setText(
+        "agyResetLabel",
+        s.agy_resets_in
+          ? `restante (${calLabel}) · renova ${s.agy_resets_in}`
+          : `quota restante (${calLabel})`,
+      );
+    }
     setText("agyBurn", `${fmtTokens(s.burn_rate?.agy_tokens_per_hour ?? 0)}/h`);
     setText("agyEta", s.burn_rate?.agy_eta_label ?? "—");
     setText("agySaved", `+${fmtTokens(s.today_saved_tokens)}`);
@@ -672,14 +734,46 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
 
   refreshBtn.addEventListener("click", () => void runAction("Atualizando...", transport.onRefresh));
   applyBtn.addEventListener("click", () => {
+    const rawAgy = quotaAgy.value.trim();
+    const parsedAgy = rawAgy === "" ? 0 : Math.max(0, Number(rawAgy) || 0);
     const patch: CockpitPatch = {
       set_profile: profileSelect.value,
       set_opencode_enabled: ocSelect.value === "true",
-      set_daily_quota_tokens: Math.max(1000, Number(quotaAgy.value) || 500000),
+      set_daily_quota_tokens: parsedAgy,
       set_opencode_daily_quota_tokens: Math.max(0, Number(quotaOc.value) || 0),
     };
     void runAction("Salvando...", () => transport.onApply(patch));
   });
+  calibrateBtn.addEventListener("click", () => {
+    const remRaw = calRemaining.value.trim();
+    const resetsRaw = calResetsIn.value.trim();
+    const patch: CockpitPatch = {};
+    if (remRaw !== "") {
+      const remNum = Number(remRaw);
+      if (!Number.isFinite(remNum) || remNum < 0 || remNum > 100) {
+        setStatus("Erro: informe % restante entre 0 e 100.");
+        return;
+      }
+      patch.calibrate_agy_remaining_pct = remNum;
+    }
+    if (resetsRaw !== "") {
+      patch.calibrate_agy_resets_in = resetsRaw;
+    }
+    if (patch.calibrate_agy_remaining_pct == null && !patch.calibrate_agy_resets_in) {
+      setStatus("Informe o % restante e/ou o tempo 'Renova em' da IDE.");
+      return;
+    }
+    void runAction("Calibrando com View Usage...", () => transport.onApply(patch));
+  });
+  for (const btn of presetBtns) {
+    btn.addEventListener("click", () => {
+      const preset = btn.dataset.preset as CockpitPatch["set_agy_preset"];
+      if (!preset) return;
+      void runAction(`Aplicando preset ${preset}...`, () =>
+        transport.onApply({ set_agy_preset: preset }),
+      );
+    });
+  }
   const handleResetCd = () =>
     void runAction("Limpando cooldown...", () => transport.onApply({ reset_cooldown: true }));
   resetCdBtn.addEventListener("click", handleResetCd);
