@@ -5,9 +5,10 @@ pub mod window;
 
 #[allow(unused_imports)]
 pub use gauge::{
-    apply_agy_preset, build_gauge_snapshot, build_gauge_snapshot_with_sources,
-    build_sparkline_buckets, calibrate_agy_quota, compute_burn_rate, BurnRateMetrics,
-    GaugeSnapshot, SparklineBucket, WindowMetrics,
+    apply_agy_preset, build_gauge_snapshot, build_gauge_snapshot_detailed,
+    build_gauge_snapshot_readonly, build_gauge_snapshot_with_sources, build_sparkline_buckets,
+    calibrate_agy_quota, compute_burn_rate, resolve_agy_mode, BurnRateMetrics, GaugeSnapshot,
+    SparklineBucket, WindowMetrics,
 };
 #[allow(unused_imports)]
 pub use store::{
@@ -17,14 +18,15 @@ pub use store::{
 };
 #[allow(unused_imports)]
 pub use transcript::{
-    scan_antigravity_transcripts_today, scan_antigravity_transcripts_window, scan_brain_dir_window,
-    AgyModelUsage, TranscriptWindowSummary,
+    scan_antigravity_transcripts_today, scan_antigravity_transcripts_window,
+    scan_antigravity_transcripts_window_since_with_options, scan_brain_dir_window,
+    scan_brain_dir_window_since_with_options, AgyModelUsage, TranscriptWindowSummary,
 };
 #[allow(unused_imports)]
 pub use window::{
-    format_duration_hm, get_pinned_agy_window_start, parse_duration_hm, pin_agy_window_resets_in,
-    quota_windows_path, update_and_get_window_resets, update_and_get_window_resets_detailed,
-    QuotaWindows,
+    compute_window_resets_readonly, format_duration_hm, get_pinned_agy_window_start,
+    parse_duration_hm, pin_agy_window_resets_in, quota_windows_path,
+    update_and_get_window_resets, update_and_get_window_resets_detailed, QuotaWindows,
 };
 
 #[cfg(test)]
@@ -361,6 +363,139 @@ mod tests {
         );
         assert_eq!(snap.zone, "tokens");
         assert_eq!(snap.remaining_percent, 100.0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn default_tokens_reais_mode_and_warnings() {
+        let cfg = Config::default();
+        assert_eq!(cfg.daily_quota_tokens, 0);
+        assert!(!cfg.agy_quota_calibrated);
+
+        let snap = build_gauge_snapshot_with_sources(
+            &cfg,
+            &StatsSummary::default(),
+            false,
+            None,
+            &OpenCodeTodayStats::default(),
+            2,
+            150_000,
+        );
+        assert_eq!(snap.zone, "tokens");
+        assert_eq!(snap.agy_mode, "tokens_reais");
+        assert_eq!(snap.used_percent, 0.0);
+        assert_eq!(snap.remaining_percent, 100.0);
+        assert_eq!(snap.without_ecollm_percent, 0.0);
+        assert!(snap
+            .warnings
+            .iter()
+            .any(|w| w.contains("binary was not found")));
+        assert!(snap.errors.is_empty());
+
+        let mut cal_cfg = cfg.clone();
+        cal_cfg.daily_quota_tokens = 1_000_000;
+        cal_cfg.agy_quota_calibrated = true;
+        let cal_snap = build_gauge_snapshot_with_sources(
+            &cal_cfg,
+            &StatsSummary::default(),
+            true,
+            Some("2.5.1".to_string()),
+            &OpenCodeTodayStats {
+                available: true,
+                ..Default::default()
+            },
+            1,
+            180_000,
+        );
+        assert_eq!(cal_snap.agy_mode, "calibrated");
+        assert!(cal_snap.warnings.is_empty());
+    }
+
+    #[test]
+    fn transcript_parser_skips_corrupted_non_utf8_and_defers_partial_lines_readonly() {
+        let tmp = env::temp_dir().join(format!("ecollm_corrupt_tx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let brain = tmp.join("brain");
+        let data_dir = tmp.join("data");
+        let logs = brain.join("conv-corrupt").join(".system_generated").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+
+        let now = Utc::now();
+        let ts1 = (now - Duration::minutes(20)).to_rfc3339();
+        let ts2 = (now - Duration::minutes(10)).to_rfc3339();
+        let ts3 = (now - Duration::minutes(2)).to_rfc3339();
+
+        let mut raw_bytes: Vec<u8> = Vec::new();
+        raw_bytes.extend_from_slice(
+            format!(
+                "{{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{ts1}\",\"model\":\"gemini-4\",\"input_tokens\":1000,\"output_tokens\":200}}\n"
+            )
+            .as_bytes(),
+        );
+        // Complete corrupted JSON line
+        raw_bytes.extend_from_slice(b"{not valid json at all\n");
+        // Complete line containing invalid UTF-8 bytes
+        raw_bytes.extend_from_slice(b"{\"broken\": \"\xff\xfe\xfd\n");
+        // Valid line after corrupted lines
+        raw_bytes.extend_from_slice(
+            format!(
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{ts2}\",\"model\":\"gemini-4\",\"input_tokens\":500,\"output_tokens\":100}}\n"
+            )
+            .as_bytes(),
+        );
+        // Trailing partial line without newline
+        raw_bytes.extend_from_slice(b"{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"created_at\":");
+        fs::write(&transcript, &raw_bytes).unwrap();
+
+        // Read-only scan must parse both valid lines, skip 2 corrupted lines, ignore trailing partial line,
+        // and NOT create transcript_cache.json
+        let ro = scan_brain_dir_window_since_with_options(&brain, &data_dir, 5, None, now, true);
+        assert_eq!(ro.window_steps, 2);
+        assert_eq!(ro.window_active_tokens, 1800);
+        assert_eq!(ro.skipped_corrupted_lines, 2);
+        assert!(!data_dir.join("transcript_cache.json").exists());
+
+        // Read-only GaugeSnapshot must also leave data_dir untouched (no transcript_cache.json, no quota_windows.json)
+        let cfg = Config::default();
+        let snap_ro = build_gauge_snapshot_readonly(
+            &cfg,
+            &StatsSummary::default(),
+            true,
+            None,
+            &OpenCodeTodayStats {
+                available: true,
+                ..Default::default()
+            },
+            None,
+            Some(&brain),
+            &data_dir,
+        );
+        assert_eq!(snap_ro.agy_mode, "tokens_reais");
+        assert_eq!(snap_ro.zone, "tokens");
+        assert_eq!(snap_ro.window.agy_skipped_corrupted_lines, 2);
+        assert!(!data_dir.join("transcript_cache.json").exists());
+        assert!(!quota_windows_path(&data_dir).exists());
+
+        // Normal (non-readonly) scan persists cache up to the partial trailing line
+        let rw1 = scan_brain_dir_window(&brain, &data_dir, 5, now);
+        assert_eq!(rw1.window_steps, 2);
+        assert_eq!(rw1.skipped_corrupted_lines, 2);
+        assert!(data_dir.join("transcript_cache.json").exists());
+
+        // Complete the trailing partial line and verify next incremental poll picks it up
+        let mut completed = fs::read(&transcript).unwrap();
+        completed.extend_from_slice(
+            format!("\"{ts3}\",\"model\":\"gemini-4\",\"input_tokens\":300,\"output_tokens\":50}}\n")
+                .as_bytes(),
+        );
+        fs::write(&transcript, completed).unwrap();
+
+        let rw2 = scan_brain_dir_window(&brain, &data_dir, 5, now);
+        assert_eq!(rw2.window_steps, 3);
+        assert_eq!(rw2.window_active_tokens, 2150);
+        assert_eq!(rw2.skipped_corrupted_lines, 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }

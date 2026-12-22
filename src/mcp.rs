@@ -9,23 +9,26 @@ use std::time::{Duration, Instant};
 
 const GAUGE_HTML: &str = include_str!("../ui/dist/gauge.html");
 
-static OC_STATS_CACHE: OnceLock<Mutex<Option<(Instant, opencode::OpenCodeTodayStats)>>> =
-    OnceLock::new();
+static OC_STATS_CACHE: OnceLock<
+    Mutex<Option<(Instant, opencode::OpenCodeTodayStats, Option<String>)>>,
+> = OnceLock::new();
 
-fn get_cached_opencode_stats(cfg: &crate::config::Config) -> opencode::OpenCodeTodayStats {
+fn get_cached_opencode_stats(
+    cfg: &crate::config::Config,
+) -> (opencode::OpenCodeTodayStats, Option<String>) {
     let cache = OC_STATS_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
-        if let Some((at, stats)) = guard.as_ref() {
+        if let Some((at, stats, warn)) = guard.as_ref() {
             if at.elapsed() < Duration::from_secs(15) {
-                return stats.clone();
+                return (stats.clone(), warn.clone());
             }
         }
     }
-    let fresh = opencode::fetch_today_stats(cfg);
+    let (fresh, warn) = crate::opencode::stats::fetch_today_stats_detailed(cfg);
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), fresh.clone()));
+        *guard = Some((Instant::now(), fresh.clone(), warn.clone()));
     }
-    fresh
+    (fresh, warn)
 }
 
 pub fn run_mcp_server() -> i32 {
@@ -221,7 +224,7 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
 pub(crate) fn format_gauge_summary(snapshot: &crate::metrics::GaugeSnapshot) -> String {
     let agy_part = if snapshot.daily_quota_tokens == 0 {
         format!(
-            "Antigravity {} tok na janela (modo tokens)",
+            "Antigravity {} tok na janela (modo Tokens Reais)",
             snapshot.today_antigravity_used_tokens
         )
     } else {
@@ -268,12 +271,19 @@ fn build_gauge_json_with_config(cfg: &crate::config::Config) -> (Value, String) 
         Some(det) => (true, det.version.clone()),
         None => (false, None),
     };
-    let oc_stats = if installed {
+    let (oc_stats, oc_stats_warn) = if installed {
         get_cached_opencode_stats(cfg)
     } else {
-        opencode::OpenCodeTodayStats::default()
+        (opencode::OpenCodeTodayStats::default(), None)
     };
-    let snapshot = metrics::build_gauge_snapshot(cfg, &summary, installed, version, &oc_stats);
+    let snapshot = metrics::build_gauge_snapshot_detailed(
+        cfg,
+        &summary,
+        installed,
+        version,
+        &oc_stats,
+        oc_stats_warn.as_deref(),
+    );
     let concise = format_gauge_summary(&snapshot);
     let val = serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}));
     (val, concise)

@@ -94,7 +94,7 @@ impl Default for Config {
             profile: Profile::Balanced,
             context_budget_tokens: 128_000,
             savings_notice_step_tokens: 2_000,
-            daily_quota_tokens: 500_000,
+            daily_quota_tokens: 0,
             agy_quota_calibrated: false,
             opencode_daily_quota_tokens: 0,
             agy_window_hours: 5,
@@ -226,7 +226,8 @@ mod tests {
         assert_eq!(cfg.profile, Profile::Balanced);
         assert_eq!(cfg.context_budget_tokens, 128_000);
         assert_eq!(cfg.savings_notice_step_tokens, 2_000);
-        assert_eq!(cfg.daily_quota_tokens, 500_000);
+        assert_eq!(cfg.daily_quota_tokens, 0);
+        assert!(!cfg.agy_quota_calibrated);
         assert_eq!(cfg.opencode_daily_quota_tokens, 0);
         assert_eq!(cfg.agy_window_hours, 5);
         assert_eq!(cfg.oc_window_hours, 5);
