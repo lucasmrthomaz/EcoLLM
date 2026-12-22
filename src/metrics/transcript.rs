@@ -31,6 +31,8 @@ pub struct TranscriptEvent {
 struct CachedConversation {
     offset: u64,
     has_exact: bool,
+    #[serde(default)]
+    skipped_corrupted_lines: usize,
     events: Vec<TranscriptEvent>,
 }
 
@@ -54,6 +56,7 @@ pub struct TranscriptWindowSummary {
     pub window_first_event: Option<DateTime<Utc>>,
     pub exact_telemetry: bool,
     pub window_events: Vec<(DateTime<Utc>, usize)>,
+    pub skipped_corrupted_lines: usize,
 }
 
 const CACHE_VERSION: u32 = 1;
@@ -83,6 +86,12 @@ fn save_cache(data_dir: &Path, cache: &TranscriptCache) {
 }
 
 pub(crate) fn antigravity_brain_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("ECOLLM_AGY_BRAIN_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
     #[cfg(windows)]
     {
         if let Ok(up) = std::env::var("USERPROFILE") {
@@ -170,6 +179,7 @@ fn update_cached_conversation(
     if file_len < cached.offset {
         cached.offset = 0;
         cached.has_exact = false;
+        cached.skipped_corrupted_lines = 0;
         cached.events.clear();
         dirty = true;
     }
@@ -178,15 +188,19 @@ fn update_cached_conversation(
         if let Ok(mut file) = File::open(transcript_path) {
             if file.seek(SeekFrom::Start(cached.offset)).is_ok() {
                 let mut reader = BufReader::new(file);
-                let mut line = String::new();
+                let mut buf: Vec<u8> = Vec::new();
                 let mut pos = cached.offset;
-                while let Ok(bytes_read) = reader.read_line(&mut line) {
+                loop {
+                    buf.clear();
+                    let Ok(bytes_read) = reader.read_until(b'\n', &mut buf) else {
+                        break;
+                    };
                     if bytes_read == 0 {
                         break;
                     }
-                    // Only advance offset for complete lines (ending with \n) or EOF JSON that parses
-                    let trimmed = line.trim();
-                    let ended_newline = line.ends_with('\n');
+                    let ended_newline = buf.ends_with(b"\n");
+                    let line_cow = String::from_utf8_lossy(&buf);
+                    let trimmed = line_cow.trim();
                     if !trimmed.is_empty() {
                         if let Some(ev) = parse_line_event(trimmed) {
                             if ev.exact {
@@ -196,7 +210,11 @@ fn update_cached_conversation(
                             pos += bytes_read as u64;
                             dirty = true;
                         } else if ended_newline {
-                            // Unparseable or irrelevant complete line: skip safely
+                            // Complete line that did not yield a token event:
+                            // count as corrupted only if JSON parsing itself fails.
+                            if serde_json::from_str::<Value>(trimmed).is_err() {
+                                cached.skipped_corrupted_lines += 1;
+                            }
                             pos += bytes_read as u64;
                             dirty = true;
                         } else {
@@ -206,8 +224,9 @@ fn update_cached_conversation(
                     } else if ended_newline {
                         pos += bytes_read as u64;
                         dirty = true;
+                    } else {
+                        break;
                     }
-                    line.clear();
                 }
                 cached.offset = pos;
             }
@@ -244,6 +263,24 @@ pub fn scan_brain_dir_window_since(
     window_hours: u64,
     window_start_override: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
+) -> TranscriptWindowSummary {
+    scan_brain_dir_window_since_with_options(
+        brain_dir,
+        data_dir,
+        window_hours,
+        window_start_override,
+        now,
+        false,
+    )
+}
+
+pub fn scan_brain_dir_window_since_with_options(
+    brain_dir: &Path,
+    data_dir: &Path,
+    window_hours: u64,
+    window_start_override: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    read_only: bool,
 ) -> TranscriptWindowSummary {
     let Ok(entries) = fs::read_dir(brain_dir) else {
         return TranscriptWindowSummary::default();
@@ -284,6 +321,7 @@ pub fn scan_brain_dir_window_since(
         if update_cached_conversation(&transcript, cached, meta.len(), retention_cutoff) {
             cache_dirty = true;
         }
+        summary.skipped_corrupted_lines += cached.skipped_corrupted_lines;
 
         let use_exact_only = cached.has_exact;
         let mut conv_in_today = false;
@@ -344,7 +382,7 @@ pub fn scan_brain_dir_window_since(
         }
     }
 
-    if cache_dirty {
+    if cache_dirty && !read_only {
         save_cache(data_dir, &cache);
     }
 
@@ -368,10 +406,31 @@ pub fn scan_antigravity_transcripts_window_since(
     window_hours: u64,
     window_start_override: Option<DateTime<Utc>>,
 ) -> TranscriptWindowSummary {
+    scan_antigravity_transcripts_window_since_with_options(
+        data_dir,
+        window_hours,
+        window_start_override,
+        false,
+    )
+}
+
+pub fn scan_antigravity_transcripts_window_since_with_options(
+    data_dir: &Path,
+    window_hours: u64,
+    window_start_override: Option<DateTime<Utc>>,
+    read_only: bool,
+) -> TranscriptWindowSummary {
     let Some(base) = antigravity_brain_dir() else {
         return TranscriptWindowSummary::default();
     };
-    scan_brain_dir_window_since(&base, data_dir, window_hours, window_start_override, Utc::now())
+    scan_brain_dir_window_since_with_options(
+        &base,
+        data_dir,
+        window_hours,
+        window_start_override,
+        Utc::now(),
+        read_only,
+    )
 }
 
 /// Backward-compatible wrapper returning `(conversations_today, active_tokens_today)`

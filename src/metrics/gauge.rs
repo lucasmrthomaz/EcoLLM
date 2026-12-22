@@ -4,15 +4,19 @@ use crate::metrics::store::{
     FilterEffectiveness, MetricEntry, RecentCommandMetric, StatsSummary,
 };
 use crate::metrics::transcript::{
-    scan_antigravity_transcripts_window_since, AgyModelUsage, TranscriptWindowSummary,
+    scan_antigravity_transcripts_window_since,
+    scan_antigravity_transcripts_window_since_with_options,
+    scan_brain_dir_window_since_with_options, AgyModelUsage, TranscriptWindowSummary,
 };
 use crate::metrics::window::{
-    format_duration_hm, get_pinned_agy_window_start, parse_duration_hm, parse_window_start,
-    pin_agy_window_resets_in, update_and_get_window_resets_detailed,
+    compute_window_resets_readonly, format_duration_hm, get_pinned_agy_window_start,
+    parse_duration_hm, parse_window_start, pin_agy_window_resets_in,
+    update_and_get_window_resets_detailed,
 };
 use crate::opencode::{OpenCodeHealthSnapshot, OpenCodeTodayStats};
 use chrono::{DateTime, Duration, Local, Utc};
 use serde::Serialize;
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct WindowMetrics {
@@ -27,6 +31,7 @@ pub struct WindowMetrics {
     pub agy_window_steps: usize,
     pub agy_window_conversations: usize,
     pub agy_exact_telemetry: bool,
+    pub agy_skipped_corrupted_lines: usize,
     pub agy_models: Vec<AgyModelUsage>,
     pub oc_window_tokens: usize,
 }
@@ -55,6 +60,7 @@ pub struct GaugeSnapshot {
     // Antigravity (local) fields (backward-compatible)
     pub daily_quota_tokens: usize,
     pub agy_quota_calibrated: bool,
+    pub agy_mode: String,
     pub antigravity_transcript_tokens_today: usize,
     pub antigravity_conversations_today: usize,
     pub today_antigravity_used_tokens: usize,
@@ -104,6 +110,57 @@ pub struct GaugeSnapshot {
     pub filter_effectiveness: Vec<FilterEffectiveness>,
     pub recent_commands: Vec<RecentCommandMetric>,
     pub opencode_health: OpenCodeHealthSnapshot,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+pub fn resolve_agy_mode(daily_quota_tokens: usize, agy_quota_calibrated: bool) -> String {
+    if daily_quota_tokens == 0 {
+        "tokens_reais".to_string()
+    } else if agy_quota_calibrated {
+        "calibrated".to_string()
+    } else {
+        "estimated".to_string()
+    }
+}
+
+fn collect_warnings(
+    cfg: &Config,
+    oc_installed: bool,
+    oc_stats: &OpenCodeTodayStats,
+    oc_stats_warning: Option<&str>,
+    opencode_health: &OpenCodeHealthSnapshot,
+    skipped_corrupted_lines: usize,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if opencode_health.in_cooldown {
+        let rem = opencode_health
+            .cooldown_remaining_label
+            .as_deref()
+            .unwrap_or("active");
+        let reason = opencode_health
+            .cooldown_reason
+            .as_deref()
+            .unwrap_or("429 rate limit");
+        warnings.push(format!("OpenCode 429 cooldown ({rem}): {reason}"));
+    }
+    if cfg.opencode.enabled && !oc_installed {
+        warnings.push("OpenCode enabled, but binary was not found".to_string());
+    } else if cfg.opencode.enabled && oc_installed {
+        if let Some(w) = oc_stats_warning {
+            if !w.trim().is_empty() {
+                warnings.push(w.to_string());
+            }
+        } else if !oc_stats.available && !opencode_health.in_cooldown {
+            warnings.push("OpenCode stats --json unavailable or returned invalid JSON".to_string());
+        }
+    }
+    if skipped_corrupted_lines > 0 {
+        warnings.push(format!(
+            "Skipped {skipped_corrupted_lines} corrupted line(s) in Antigravity transcript.jsonl"
+        ));
+    }
+    warnings
 }
 
 fn format_eta(mins: u64) -> String {
@@ -288,10 +345,13 @@ pub fn build_gauge_snapshot_with_sources(
     };
 
     let opencode_health = OpenCodeHealthSnapshot::from_basic(cfg.opencode.enabled, oc_installed);
+    let agy_mode = resolve_agy_mode(cfg.daily_quota_tokens, cfg.agy_quota_calibrated);
+    let warnings = collect_warnings(cfg, oc_installed, oc_stats, None, &opencode_health, 0);
 
     GaugeSnapshot {
         daily_quota_tokens: cfg.daily_quota_tokens,
         agy_quota_calibrated: cfg.agy_quota_calibrated,
+        agy_mode,
         antigravity_transcript_tokens_today: agy_transcript_tokens,
         antigravity_conversations_today: agy_convs,
         today_antigravity_used_tokens,
@@ -338,9 +398,12 @@ pub fn build_gauge_snapshot_with_sources(
         filter_effectiveness: Vec::new(),
         recent_commands: Vec::new(),
         opencode_health,
+        warnings,
+        errors: Vec::new(),
     }
 }
 
+#[allow(dead_code)]
 pub fn build_gauge_snapshot(
     cfg: &Config,
     summary: &StatsSummary,
@@ -349,10 +412,95 @@ pub fn build_gauge_snapshot(
     oc_stats: &OpenCodeTodayStats,
 ) -> GaugeSnapshot {
     let data_dir = crate::config::resolve_data_dir();
+    build_gauge_snapshot_internal(
+        cfg,
+        summary,
+        oc_installed,
+        oc_version,
+        oc_stats,
+        None,
+        &data_dir,
+        None,
+        false,
+    )
+}
+
+pub fn build_gauge_snapshot_detailed(
+    cfg: &Config,
+    summary: &StatsSummary,
+    oc_installed: bool,
+    oc_version: Option<String>,
+    oc_stats: &OpenCodeTodayStats,
+    oc_stats_warning: Option<&str>,
+) -> GaugeSnapshot {
+    let data_dir = crate::config::resolve_data_dir();
+    build_gauge_snapshot_internal(
+        cfg,
+        summary,
+        oc_installed,
+        oc_version,
+        oc_stats,
+        oc_stats_warning,
+        &data_dir,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_gauge_snapshot_readonly(
+    cfg: &Config,
+    summary: &StatsSummary,
+    oc_installed: bool,
+    oc_version: Option<String>,
+    oc_stats: &OpenCodeTodayStats,
+    oc_stats_warning: Option<&str>,
+    brain_dir_override: Option<&Path>,
+    data_dir: &Path,
+) -> GaugeSnapshot {
+    build_gauge_snapshot_internal(
+        cfg,
+        summary,
+        oc_installed,
+        oc_version,
+        oc_stats,
+        oc_stats_warning,
+        data_dir,
+        brain_dir_override,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gauge_snapshot_internal(
+    cfg: &Config,
+    summary: &StatsSummary,
+    oc_installed: bool,
+    oc_version: Option<String>,
+    oc_stats: &OpenCodeTodayStats,
+    oc_stats_warning: Option<&str>,
+    data_dir: &Path,
+    brain_dir_override: Option<&Path>,
+    read_only: bool,
+) -> GaugeSnapshot {
     let now = Utc::now();
-    let pinned_start = get_pinned_agy_window_start(&data_dir, cfg.agy_window_hours, now);
-    let transcript_summary: TranscriptWindowSummary =
-        scan_antigravity_transcripts_window_since(&data_dir, cfg.agy_window_hours, pinned_start);
+    let pinned_start = get_pinned_agy_window_start(data_dir, cfg.agy_window_hours, now);
+    let transcript_summary: TranscriptWindowSummary = match brain_dir_override {
+        Some(bd) => scan_brain_dir_window_since_with_options(
+            bd,
+            data_dir,
+            cfg.agy_window_hours,
+            pinned_start,
+            now,
+            read_only,
+        ),
+        None => scan_antigravity_transcripts_window_since_with_options(
+            data_dir,
+            cfg.agy_window_hours,
+            pinned_start,
+            read_only,
+        ),
+    };
 
     // Prefer exact rolling-window active tokens when present, falling back to today totals
     let agy_tokens_for_gauge = if transcript_summary.window_active_tokens > 0 {
@@ -376,15 +524,27 @@ pub fn build_gauge_snapshot(
         agy_tokens_for_gauge,
     );
 
-    let (agy_resets, oc_resets, agy_start, oc_start) = update_and_get_window_resets_detailed(
-        &data_dir,
-        snapshot.today_antigravity_used_tokens,
-        oc_stats.total_active_tokens,
-        cfg.agy_window_hours,
-        cfg.oc_window_hours,
-        transcript_summary.window_first_event,
-        None,
-    );
+    let (agy_resets, oc_resets, agy_start, oc_start) = if read_only {
+        compute_window_resets_readonly(
+            data_dir,
+            snapshot.today_antigravity_used_tokens,
+            oc_stats.total_active_tokens,
+            cfg.agy_window_hours,
+            cfg.oc_window_hours,
+            transcript_summary.window_first_event,
+            None,
+        )
+    } else {
+        update_and_get_window_resets_detailed(
+            data_dir,
+            snapshot.today_antigravity_used_tokens,
+            oc_stats.total_active_tokens,
+            cfg.agy_window_hours,
+            cfg.oc_window_hours,
+            transcript_summary.window_first_event,
+            None,
+        )
+    };
 
     snapshot.agy_resets_in_secs = agy_resets;
     snapshot.oc_resets_in_secs = oc_resets;
@@ -403,6 +563,7 @@ pub fn build_gauge_snapshot(
         agy_window_steps: transcript_summary.window_steps,
         agy_window_conversations: transcript_summary.window_conversations,
         agy_exact_telemetry: transcript_summary.exact_telemetry,
+        agy_skipped_corrupted_lines: transcript_summary.skipped_corrupted_lines,
         agy_models: transcript_summary.window_models,
         oc_window_tokens: oc_stats.total_active_tokens,
     };
@@ -417,7 +578,7 @@ pub fn build_gauge_snapshot(
         now,
     );
 
-    let entries = read_metrics(&data_dir);
+    let entries = read_metrics(data_dir);
     snapshot.sparkline = build_sparkline_buckets(
         &transcript_summary.window_events,
         &entries,
@@ -429,7 +590,16 @@ pub fn build_gauge_snapshot(
         compute_filter_effectiveness(&entries, cfg.agy_window_hours, now);
     snapshot.recent_commands = compute_recent_commands(&entries, 8);
     snapshot.opencode_health =
-        crate::opencode::quota_guard::get_health_snapshot(&data_dir, cfg.opencode.enabled, oc_installed);
+        crate::opencode::quota_guard::get_health_snapshot(data_dir, cfg.opencode.enabled, oc_installed);
+    snapshot.warnings = collect_warnings(
+        cfg,
+        oc_installed,
+        oc_stats,
+        oc_stats_warning,
+        &snapshot.opencode_health,
+        transcript_summary.skipped_corrupted_lines,
+    );
+    snapshot.errors = Vec::new();
 
     snapshot
 }

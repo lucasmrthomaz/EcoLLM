@@ -1,7 +1,11 @@
 src/**
+test/**
+out/**
+.vscode-test/**
 node_modules/**
 *.ts
 tsconfig.json
+tsconfig.test.json
 .vscode/**
 .gitignore
 *.map

@@ -177,6 +177,35 @@ pub fn probe_version(bin: &Path) -> Option<String> {
 }
 
 pub fn detect_opencode(cfg: &Config) -> Option<DetectedOpenCode> {
+    let env_override = env::var("ECOLLM_OPENCODE_BIN").ok();
+    detect_opencode_with_override(cfg, env_override.as_deref())
+}
+
+pub fn detect_opencode_with_override(
+    cfg: &Config,
+    bin_override: Option<&str>,
+) -> Option<DetectedOpenCode> {
+    if let Some(raw_override) = bin_override {
+        let trimmed = raw_override.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("missing")
+        {
+            return None;
+        }
+        let p = PathBuf::from(trimmed);
+        if !p.is_file() {
+            return None;
+        }
+        let version = probe_version(&p);
+        let semver = version.as_deref().and_then(parse_semver);
+        return Some(DetectedOpenCode {
+            path: p,
+            version,
+            semver,
+        });
+    }
+
     if let Some(ref custom) = cfg.opencode.binary_path {
         let p = PathBuf::from(custom.trim());
         if p.is_file() {
@@ -219,6 +248,21 @@ pub fn detect_opencode(cfg: &Config) -> Option<DetectedOpenCode> {
 }
 
 pub fn has_opencode_binary(cfg: &Config) -> bool {
+    let env_override = env::var("ECOLLM_OPENCODE_BIN").ok();
+    has_opencode_binary_with_override(cfg, env_override.as_deref())
+}
+
+pub fn has_opencode_binary_with_override(cfg: &Config, bin_override: Option<&str>) -> bool {
+    if let Some(raw_override) = bin_override {
+        let trimmed = raw_override.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("missing")
+        {
+            return false;
+        }
+        return Path::new(trimmed).is_file();
+    }
     if let Some(ref custom) = cfg.opencode.binary_path {
         if Path::new(custom.trim()).is_file() {
             return true;
@@ -626,4 +670,62 @@ pub fn format_delegate_report(res: &DelegateResult) -> String {
     }
     out.push_str(&format!("\nSummary:\n{}\n", res.summary));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn opencode_bin_override_blocks_system_fallback_and_uses_explicit_file() {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp = env::temp_dir().join(format!("ecollm_oc_client_test_{}_{}", std::process::id(), id));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let cfg = Config::default();
+
+        // Explicit missing/none/empty overrides must return None / false without falling back
+        assert!(detect_opencode_with_override(&cfg, Some("")).is_none());
+        assert!(detect_opencode_with_override(&cfg, Some("none")).is_none());
+        assert!(detect_opencode_with_override(&cfg, Some("missing")).is_none());
+        assert!(detect_opencode_with_override(
+            &cfg,
+            Some(tmp.join("does_not_exist").to_string_lossy().as_ref())
+        )
+        .is_none());
+        assert!(!has_opencode_binary_with_override(&cfg, Some("none")));
+        assert!(!has_opencode_binary_with_override(&cfg, Some("missing")));
+        assert!(!has_opencode_binary_with_override(&cfg, Some("")));
+
+        // Explicit existing script must be detected directly
+        #[cfg(windows)]
+        let script = {
+            let p = tmp.join("mock_opencode.cmd");
+            fs::write(&p, "@echo off\r\necho opencode v2.5.9\r\n").unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let script = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = tmp.join("mock_opencode.sh");
+            fs::write(&p, "#!/bin/sh\necho 'opencode v2.5.9'\n").unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let s = script.to_string_lossy().to_string();
+        assert!(has_opencode_binary_with_override(&cfg, Some(&s)));
+        let det = detect_opencode_with_override(&cfg, Some(&s)).expect("detected custom script");
+        assert_eq!(det.path, script);
+        assert_eq!(det.version.as_deref(), Some("opencode v2.5.9"));
+        assert_eq!(det.semver, Some((2, 5, 9)));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

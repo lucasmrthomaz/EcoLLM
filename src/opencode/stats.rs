@@ -1,7 +1,8 @@
 use crate::config::Config;
-use crate::opencode::client::{build_opencode_command, detect_opencode};
+use crate::opencode::client::{build_opencode_command, detect_opencode_with_override};
 use crate::opencode::{OpenCodeModelUsage, OpenCodeTodayStats};
 use serde_json::Value;
+use std::env;
 
 fn as_usize(v: &Value, key: &str) -> usize {
     v.get(key).and_then(|x| x.as_u64()).unwrap_or(0) as usize
@@ -133,9 +134,27 @@ pub fn parse_opencode_stats_json(raw: &str) -> OpenCodeTodayStats {
     out
 }
 
+#[allow(dead_code)]
 pub fn fetch_today_stats(cfg: &Config) -> OpenCodeTodayStats {
-    let Some(detected) = detect_opencode(cfg) else {
-        return OpenCodeTodayStats::default();
+    fetch_today_stats_detailed(cfg).0
+}
+
+pub fn fetch_today_stats_detailed(cfg: &Config) -> (OpenCodeTodayStats, Option<String>) {
+    let env_override = env::var("ECOLLM_OPENCODE_BIN").ok();
+    fetch_today_stats_detailed_with_override(cfg, env_override.as_deref())
+}
+
+pub fn fetch_today_stats_detailed_with_override(
+    cfg: &Config,
+    bin_override: Option<&str>,
+) -> (OpenCodeTodayStats, Option<String>) {
+    let Some(detected) = detect_opencode_with_override(cfg, bin_override) else {
+        let warn = if cfg.opencode.enabled {
+            Some("OpenCode binary not found".to_string())
+        } else {
+            None
+        };
+        return (OpenCodeTodayStats::default(), warn);
     };
     let args = vec![
         "stats".to_string(),
@@ -146,16 +165,187 @@ pub fn fetch_today_stats(cfg: &Config) -> OpenCodeTodayStats {
         "--json".to_string(),
     ];
     let output = build_opencode_command(&detected.path, &args).output();
-    let Ok(out) = output else {
-        return OpenCodeTodayStats::default();
+    let out = match output {
+        Ok(o) => o,
+        Err(e) => {
+            return (
+                OpenCodeTodayStats::default(),
+                Some(format!("Failed to execute opencode stats --json: {e}")),
+            );
+        }
     };
     if !out.status.success() {
-        return OpenCodeTodayStats::default();
+        let code = out.status.code().unwrap_or(1);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        let snippet: String = detail.chars().take(160).collect();
+        let warn = if snippet.is_empty() {
+            format!("opencode stats --json exited with status {code}")
+        } else {
+            format!("opencode stats --json exited with status {code}: {snippet}")
+        };
+        return (OpenCodeTodayStats::default(), Some(warn));
     }
     let raw = String::from_utf8_lossy(&out.stdout);
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return OpenCodeTodayStats::default();
+        return (
+            OpenCodeTodayStats::default(),
+            Some("opencode stats --json returned empty stdout".to_string()),
+        );
     }
-    parse_opencode_stats_json(trimmed)
+    let parsed = parse_opencode_stats_json(trimmed);
+    if !parsed.available {
+        return (
+            parsed,
+            Some("opencode stats --json returned invalid JSON".to_string()),
+        );
+    }
+    (parsed, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn unique_tmp_dir(prefix: &str) -> std::path::PathBuf {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), id));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_mock_opencode_script(dir: &std::path::Path, name: &str, body_lines: &[&str]) -> String {
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{name}.cmd"));
+            let mut content = String::from("@echo off\r\n");
+            for line in body_lines {
+                content.push_str(line);
+                content.push_str("\r\n");
+            }
+            fs::write(&path, content).unwrap();
+            path.to_string_lossy().to_string()
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(format!("{name}.sh"));
+            let mut content = String::from("#!/bin/sh\n");
+            for line in body_lines {
+                content.push_str(line);
+                content.push('\n');
+            }
+            fs::write(&path, content).unwrap();
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+            path.to_string_lossy().to_string()
+        }
+    }
+
+    #[test]
+    fn fetch_today_stats_detailed_handles_missing_invalid_exit_and_valid_json() {
+        let tmp = unique_tmp_dir("ecollm_oc_stats_test");
+        let cfg = Config::default();
+
+        // 1. Missing binary while enabled -> warning
+        let (st, warn) = fetch_today_stats_detailed_with_override(&cfg, Some("none"));
+        assert!(!st.available);
+        assert!(warn.as_deref().unwrap_or("").contains("not found"));
+
+        // 2. Non-zero exit -> warning with exit status
+        #[cfg(windows)]
+        let fail_script = write_mock_opencode_script(
+            &tmp,
+            "oc_fail",
+            &[
+                "if \"%1\"==\"--version\" (echo opencode v2.5.1& exit /b 0)",
+                "echo simulated stats failure 1>&2",
+                "exit /b 1",
+            ],
+        );
+        #[cfg(not(windows))]
+        let fail_script = write_mock_opencode_script(
+            &tmp,
+            "oc_fail",
+            &[
+                "if [ \"$1\" = \"--version\" ]; then echo 'opencode v2.5.1'; exit 0; fi",
+                "echo 'simulated stats failure' >&2",
+                "exit 1",
+            ],
+        );
+        let (st_fail, warn_fail) =
+            fetch_today_stats_detailed_with_override(&cfg, Some(&fail_script));
+        assert!(!st_fail.available);
+        let wf = warn_fail.expect("expected warning on non-zero exit");
+        assert!(wf.contains("exited with status 1"), "wf={wf}");
+
+        // 3. Invalid JSON -> warning without panic
+        #[cfg(windows)]
+        let bad_json_script = write_mock_opencode_script(
+            &tmp,
+            "oc_bad_json",
+            &[
+                "if \"%1\"==\"--version\" (echo opencode v2.5.1& exit /b 0)",
+                "echo {corrupt_json",
+                "exit /b 0",
+            ],
+        );
+        #[cfg(not(windows))]
+        let bad_json_script = write_mock_opencode_script(
+            &tmp,
+            "oc_bad_json",
+            &[
+                "if [ \"$1\" = \"--version\" ]; then echo 'opencode v2.5.1'; exit 0; fi",
+                "echo '{corrupt_json'",
+                "exit 0",
+            ],
+        );
+        let (st_bad, warn_bad) =
+            fetch_today_stats_detailed_with_override(&cfg, Some(&bad_json_script));
+        assert!(!st_bad.available);
+        assert!(warn_bad
+            .as_deref()
+            .unwrap_or("")
+            .contains("invalid JSON"));
+
+        // 4. Valid JSON -> available=true, no warning
+        #[cfg(windows)]
+        let ok_script = write_mock_opencode_script(
+            &tmp,
+            "oc_ok",
+            &[
+                "if \"%1\"==\"--version\" (echo opencode v2.5.1& exit /b 0)",
+                "echo {\"sessions\":2,\"prompts\":5,\"steps\":8,\"cost\":0.42,\"tokens\":{\"input\":1000,\"output\":500,\"reasoning\":100,\"cache\":{\"read\":200,\"write\":50}},\"models\":[]}",
+                "exit /b 0",
+            ],
+        );
+        #[cfg(not(windows))]
+        let ok_script = write_mock_opencode_script(
+            &tmp,
+            "oc_ok",
+            &[
+                "if [ \"$1\" = \"--version\" ]; then echo 'opencode v2.5.1'; exit 0; fi",
+                "echo '{\"sessions\":2,\"prompts\":5,\"steps\":8,\"cost\":0.42,\"tokens\":{\"input\":1000,\"output\":500,\"reasoning\":100,\"cache\":{\"read\":200,\"write\":50}},\"models\":[]}'",
+                "exit 0",
+            ],
+        );
+        let (st_ok, warn_ok) = fetch_today_stats_detailed_with_override(&cfg, Some(&ok_script));
+        assert!(st_ok.available);
+        assert!(warn_ok.is_none());
+        assert_eq!(st_ok.total_active_tokens, 1600);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

@@ -122,6 +122,51 @@ pub fn update_and_get_window_resets_detailed(
     agy_first_event: Option<DateTime<Utc>>,
     oc_first_event: Option<DateTime<Utc>>,
 ) -> (Option<u64>, Option<u64>, Option<String>, Option<String>) {
+    compute_window_resets_internal(
+        data_dir,
+        agy_used,
+        oc_used,
+        agy_hours,
+        oc_hours,
+        agy_first_event,
+        oc_first_event,
+        true,
+    )
+}
+
+/// Strictly read-only variant of `update_and_get_window_resets_detailed`.
+/// Computes rolling window resets in memory without creating or mutating `quota_windows.json`.
+pub fn compute_window_resets_readonly(
+    data_dir: &Path,
+    agy_used: usize,
+    oc_used: usize,
+    agy_hours: u64,
+    oc_hours: u64,
+    agy_first_event: Option<DateTime<Utc>>,
+    oc_first_event: Option<DateTime<Utc>>,
+) -> (Option<u64>, Option<u64>, Option<String>, Option<String>) {
+    compute_window_resets_internal(
+        data_dir,
+        agy_used,
+        oc_used,
+        agy_hours,
+        oc_hours,
+        agy_first_event,
+        oc_first_event,
+        false,
+    )
+}
+
+fn compute_window_resets_internal(
+    data_dir: &Path,
+    agy_used: usize,
+    oc_used: usize,
+    agy_hours: u64,
+    oc_hours: u64,
+    agy_first_event: Option<DateTime<Utc>>,
+    oc_first_event: Option<DateTime<Utc>>,
+    persist: bool,
+) -> (Option<u64>, Option<u64>, Option<String>, Option<String>) {
     let mut windows = load_quota_windows(data_dir);
     let now = Utc::now();
     let mut dirty = false;
@@ -146,7 +191,7 @@ pub fn update_and_get_window_resets_detailed(
         &mut dirty,
     );
 
-    if dirty {
+    if persist && dirty {
         let _ = save_quota_windows(data_dir, &windows);
     }
 

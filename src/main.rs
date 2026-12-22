@@ -67,7 +67,14 @@ enum Commands {
         profile: Option<Profile>,
     },
     /// Verify EcoLLM configuration, plugin files, and hook health
-    Doctor,
+    Doctor {
+        /// Run non-mutating live end-to-end verification (AGY + OpenCode + VSIX + Gauge JSON)
+        #[arg(long)]
+        e2e: bool,
+        /// Emit structured JSON report (with --e2e)
+        #[arg(long)]
+        json: bool,
+    },
     /// Install or update the EcoLLM Antigravity plugin, config, and PATH
     Init {
         /// Initial or updated compression profile
@@ -340,7 +347,13 @@ fn main() {
             }
             0
         }
-        Commands::Doctor => doctor::run_doctor(),
+        Commands::Doctor { e2e, json } => {
+            if e2e {
+                doctor::run_doctor_e2e(json)
+            } else {
+                doctor::run_doctor()
+            }
+        }
         Commands::Init {
             profile,
             no_path,

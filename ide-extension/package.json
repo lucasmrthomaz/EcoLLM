@@ -52,12 +52,23 @@
     }
   },
   "scripts": {
+    "compile": "tsc -p ./",
     "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --outfile=dist/extension.js --minify",
+    "compile:tests": "tsc -p tsconfig.test.json",
+    "test:dom": "mocha out/test/dom/**/*.test.js",
+    "test:e2e": "node out/test/runTest.js",
+    "test": "npm run compile && npm run build && npm run compile:tests && npm run test:dom && npm run test:e2e",
     "package": "npx --yes @vscode/vsce package --no-dependencies -o ecollm-statusbar.vsix"
   },
   "devDependencies": {
+    "@types/jsdom": "^21.1.7",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.10.0",
     "@types/vscode": "^1.90.0",
+    "@vscode/test-electron": "^2.4.1",
     "esbuild": "^0.25.0",
+    "jsdom": "^26.0.0",
+    "mocha": "^10.8.2",
     "typescript": "^5.8.0"
   }
 }

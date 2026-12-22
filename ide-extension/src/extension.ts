@@ -39,6 +39,7 @@ type WindowMetrics = {
   agy_window_steps: number;
   agy_window_conversations: number;
   agy_exact_telemetry: boolean;
+  agy_skipped_corrupted_lines?: number;
 };
 
 type BurnRateMetrics = {
@@ -58,6 +59,9 @@ type OpenCodeHealthSnapshot = {
 type GaugeSnapshot = {
   daily_quota_tokens: number;
   agy_quota_calibrated?: boolean;
+  agy_mode?: string;
+  warnings?: string[];
+  errors?: string[];
   antigravity_transcript_tokens_today: number;
   antigravity_conversations_today: number;
   today_antigravity_used_tokens: number;
@@ -77,6 +81,8 @@ type GaugeSnapshot = {
   opencode_zone: string;
   agy_window_hours?: number;
   oc_window_hours?: number;
+  agy_resets_in_secs?: number | null;
+  oc_resets_in_secs?: number | null;
   agy_resets_in?: string | null;
   oc_resets_in?: string | null;
   combined_total_tokens: number;
@@ -106,14 +112,46 @@ type CockpitPatch = {
   reset_windows?: boolean;
 };
 
+export type StatusTone = "normal" | "warning" | "error";
+
+export type EcoLlmExtensionApi = {
+  pollNow: () => Promise<void>;
+  openPanel: () => void;
+  closePanel: () => void;
+  getState: () => {
+    statusText: string;
+    statusTooltip: string;
+    statusTone: StatusTone;
+    hasErrorBackground: boolean;
+    hasWarningBackground: boolean;
+    lastSnapshot: GaugeSnapshot | undefined;
+    lastError: string | undefined;
+    panelOpen: boolean;
+    panelHtml: string | undefined;
+  };
+};
+
 let statusItem: vscode.StatusBarItem;
 let timer: NodeJS.Timeout | undefined;
 let lastSnapshot: GaugeSnapshot | undefined;
 let lastError: string | undefined;
-let polling = false;
+let inFlightPoll: Promise<void> | undefined;
+let repollRequested = false;
 let panel: vscode.WebviewPanel | undefined;
+let panelHtml: string | undefined;
+let disposed = false;
+let statusTone: StatusTone = "normal";
 
-export function activate(context: vscode.ExtensionContext): void {
+export function activate(context: vscode.ExtensionContext): EcoLlmExtensionApi {
+  disposed = false;
+  lastSnapshot = undefined;
+  lastError = undefined;
+  inFlightPoll = undefined;
+  repollRequested = false;
+  panel = undefined;
+  panelHtml = undefined;
+  statusTone = "normal";
+
   statusItem = vscode.window.createStatusBarItem("ecollm.gauge", vscode.StatusBarAlignment.Right, 1000);
   statusItem.name = "EcoLLM Cockpit";
   statusItem.command = "ecollm.gauge.menu";
@@ -147,14 +185,41 @@ export function activate(context: vscode.ExtensionContext): void {
 
   restartTimer();
   void pollOnce();
+
+  return {
+    pollNow: () => pollOnce(),
+    openPanel: () => openPanel(context),
+    closePanel: () => {
+      panel?.dispose();
+      panel = undefined;
+      panelHtml = undefined;
+    },
+    getState: () => ({
+      statusText: statusItem?.text ?? "",
+      statusTooltip:
+        typeof statusItem?.tooltip === "string"
+          ? statusItem.tooltip
+          : statusItem?.tooltip?.value ?? "",
+      statusTone,
+      hasErrorBackground: statusTone === "error",
+      hasWarningBackground: statusTone === "warning",
+      lastSnapshot,
+      lastError,
+      panelOpen: panel !== undefined,
+      panelHtml,
+    }),
+  };
 }
 
 export function deactivate(): void {
+  disposed = true;
   if (timer) {
     clearInterval(timer);
     timer = undefined;
   }
   panel?.dispose();
+  panel = undefined;
+  panelHtml = undefined;
 }
 
 function restartTimer(): void {
@@ -162,6 +227,7 @@ function restartTimer(): void {
     clearInterval(timer);
     timer = undefined;
   }
+  if (disposed) return;
   const cfg = vscode.workspace.getConfiguration("ecollm.gauge");
   const seconds = Math.max(5, Number(cfg.get<number>("refreshIntervalSeconds") ?? 15));
   timer = setInterval(() => {
@@ -175,14 +241,21 @@ function resolveBinary(): string {
   if (configured) {
     return configured;
   }
+  const testBin = (process.env.ECOLLM_TEST_BIN ?? "").trim();
+  if (testBin) {
+    return testBin;
+  }
+  const homeDir = os.homedir() || process.env.USERPROFILE || process.env.HOME || "";
   const exe = process.platform === "win32" ? "ecollm.exe" : "ecollm";
-  const defaultPath = path.join(os.homedir(), ".gemini", "config", "plugins", "ecollm", "bin", exe);
-  try {
-    if (fs.existsSync(defaultPath)) {
-      return defaultPath;
+  if (homeDir) {
+    const defaultPath = path.join(homeDir, ".gemini", "config", "plugins", "ecollm", "bin", exe);
+    try {
+      if (fs.existsSync(defaultPath)) {
+        return defaultPath;
+      }
+    } catch {
+      // fall back to PATH
     }
-  } catch {
-    // fall back to PATH
   }
   return "ecollm";
 }
@@ -205,14 +278,12 @@ function execFileText(bin: string, args: string[], timeoutMs = 20000): Promise<{
   });
 }
 
-async function pollOnce(): Promise<void> {
-  if (polling) {
-    return;
-  }
-  polling = true;
+async function runSinglePoll(): Promise<void> {
+  if (disposed) return;
   try {
     const bin = resolveBinary();
     const { stdout } = await execFileText(bin, ["gauge", "--json"], 20000);
+    if (disposed) return;
     const parsed = JSON.parse(stdout) as GaugeSnapshot;
     if (!parsed || typeof parsed !== "object" || typeof parsed.daily_quota_tokens !== "number") {
       throw new Error("invalid gauge JSON");
@@ -222,12 +293,32 @@ async function pollOnce(): Promise<void> {
     renderStatus(parsed);
     postToPanel(parsed, undefined);
   } catch (err: any) {
+    if (disposed) return;
     lastError = err?.message ? String(err.message) : String(err);
     renderError(lastError);
     postToPanel(lastSnapshot, lastError);
-  } finally {
-    polling = false;
   }
+}
+
+async function pollOnce(): Promise<void> {
+  if (disposed) {
+    return;
+  }
+  if (inFlightPoll) {
+    repollRequested = true;
+    await inFlightPoll;
+    return;
+  }
+  inFlightPoll = (async () => {
+    do {
+      repollRequested = false;
+      if (disposed) break;
+      await runSinglePoll();
+    } while (repollRequested && !disposed);
+  })().finally(() => {
+    inFlightPoll = undefined;
+  });
+  await inFlightPoll;
 }
 
 async function applyPatch(patch: CockpitPatch): Promise<void> {
@@ -299,25 +390,45 @@ function bar(pct: number, width = 10): string {
 }
 
 function renderStatus(s: GaugeSnapshot): void {
-  const tokensMode = s.daily_quota_tokens === 0 || s.zone === "tokens";
+  if (disposed) return;
+
+  const tokensMode =
+    s.daily_quota_tokens === 0 || s.zone === "tokens" || s.agy_mode === "tokens_reais";
   const rem = Math.round(s.remaining_percent ?? 0);
   const off = Math.round(s.opencode_offload_percent ?? 0);
-  const inCd = s.opencode_health?.in_cooldown;
-  const ocPart = inCd
-    ? `$(warning) OC 429 (${s.opencode_health?.cooldown_remaining_label ?? "?"})`
-    : `OC ${off}%`;
-  const agyPart = tokensMode
-    ? `AGY ${fmtTokens(s.window?.agy_window_tokens ?? s.today_antigravity_used_tokens)}`
-    : `AGY ${rem}%`;
+  const agyTokens = s.window?.agy_window_tokens ?? s.today_antigravity_used_tokens;
+  const agyPart = tokensMode ? `AGY ${fmtTokens(agyTokens)}` : `AGY ${rem}%`;
+
+  const ocEnabled = s.opencode_enabled !== false;
+  const ocInstalled = Boolean(s.opencode_installed);
+  const ocInCooldown = Boolean(ocEnabled && ocInstalled && s.opencode_health?.in_cooldown);
+  const ocAvailable = Boolean(s.opencode_stats?.available);
+
+  let ocPart: string;
+  if (!ocEnabled) {
+    ocPart = "OC off";
+  } else if (!ocInstalled) {
+    ocPart = "OC n/a";
+  } else if (ocInCooldown) {
+    ocPart = `$(warning) OC 429 (${s.opencode_health?.cooldown_remaining_label ?? "?"})`;
+  } else if (!ocAvailable) {
+    ocPart = "OC --";
+  } else {
+    ocPart = `OC ${off}%`;
+  }
+
   statusItem.text = `$(dashboard) ${agyPart} · ${ocPart} · +${fmtTokens(s.today_saved_tokens)}`;
 
-  if ((!tokensMode && s.zone === "red") || inCd) {
+  if ((!tokensMode && s.zone === "red") || ocInCooldown) {
+    statusTone = "error";
     statusItem.color = undefined;
     statusItem.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
   } else if (!tokensMode && s.zone === "amber") {
+    statusTone = "warning";
     statusItem.color = undefined;
     statusItem.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
   } else {
+    statusTone = "normal";
     statusItem.color = "#10b981";
     statusItem.backgroundColor = undefined;
   }
@@ -326,6 +437,8 @@ function renderStatus(s: GaugeSnapshot): void {
 }
 
 function renderError(message: string): void {
+  if (disposed) return;
+  statusTone = "normal";
   statusItem.text = "$(dashboard) EcoLLM ?";
   statusItem.color = undefined;
   statusItem.backgroundColor = undefined;
@@ -354,25 +467,44 @@ function buildTooltip(s: GaugeSnapshot | undefined, err: string | undefined): vs
     return md;
   }
 
-  if (s.opencode_health?.in_cooldown) {
+  const ocEnabled = s.opencode_enabled !== false;
+  const ocInstalled = Boolean(s.opencode_installed);
+  const ocInCooldown = Boolean(ocEnabled && ocInstalled && s.opencode_health?.in_cooldown);
+  const ocAvailable = Boolean(s.opencode_stats?.available);
+
+  if (ocInCooldown) {
     md.appendMarkdown(
-      `$(warning) **OpenCode em cooldown 429** (${mdEscape(s.opencode_health.cooldown_remaining_label ?? "?")} restante) · fallback direto Antigravity ativo\n\n`,
+      `$(warning) **OpenCode em cooldown 429** (${mdEscape(s.opencode_health?.cooldown_remaining_label ?? "?")} restante) · fallback direto Antigravity ativo\n\n`,
     );
   }
 
-  const tokensMode = s.daily_quota_tokens === 0 || s.zone === "tokens";
+  const tokensMode =
+    s.daily_quota_tokens === 0 || s.zone === "tokens" || s.agy_mode === "tokens_reais";
+  const agyTokens = s.window?.agy_window_tokens ?? s.today_antigravity_used_tokens;
   const telemetryTag = s.window?.agy_exact_telemetry ? "tokens exatos" : "tokens estimados";
-  const quotaTag = tokensMode ? "modo tokens" : s.agy_quota_calibrated ? "cota calibrada" : "cota estimada";
-  md.appendMarkdown(`**Antigravity** ${zoneEmoji(s.zone)} ${mdEscape(s.zone)} · _${telemetryTag} · ${quotaTag}_\n\n`);
+  const quotaTag = tokensMode
+    ? "Tokens Reais (sem cota inventada)"
+    : s.agy_quota_calibrated
+      ? `cota calibrada (${fmtPct(s.remaining_percent, 0)} restante)`
+      : "cota estimada";
+  const agyZoneLabel = tokensMode ? "Tokens Reais" : s.zone;
+  md.appendMarkdown(
+    `**Antigravity** ${zoneEmoji(s.zone)} ${mdEscape(agyZoneLabel)} · _${telemetryTag} · ${mdEscape(quotaTag)}_\n\n`,
+  );
   const agyRenew = s.agy_resets_in ? ` · Renova em ${s.agy_resets_in}` : "";
   if (tokensMode) {
     md.appendMarkdown(
-      `- Janela ${s.agy_window_hours ?? 5}h: **${fmtTokens(s.today_antigravity_used_tokens)}** tokens (sem teto fixo)${agyRenew}\n`,
+      `- Janela ${s.agy_window_hours ?? 5}h: **${fmtTokens(agyTokens)}** tokens reais (sem cota inventada)${agyRenew}\n`,
+    );
+  } else if (s.agy_quota_calibrated) {
+    md.appendMarkdown(`\`${bar(s.used_percent)}\` ${fmtPct(s.used_percent, 1)} usado\n\n`);
+    md.appendMarkdown(
+      `- Janela ${s.agy_window_hours ?? 5}h: cota calibrada **${fmtPct(s.remaining_percent, 1)} restante** · tokens exatos **${fmtTokens(agyTokens)}** / ${fmtTokens(s.daily_quota_tokens)}${agyRenew}\n`,
     );
   } else {
     md.appendMarkdown(`\`${bar(s.used_percent)}\` ${fmtPct(s.used_percent, 1)} usado\n\n`);
     md.appendMarkdown(
-      `- Janela ${s.agy_window_hours ?? 5}h: **${fmtTokens(s.today_antigravity_used_tokens)}** / ${fmtTokens(s.daily_quota_tokens)} (${fmtPct(s.remaining_percent, 1)} restante)${agyRenew}\n`,
+      `- Janela ${s.agy_window_hours ?? 5}h: **${fmtTokens(agyTokens)}** / ${fmtTokens(s.daily_quota_tokens)} (${fmtPct(s.remaining_percent, 1)} restante)${agyRenew}\n`,
     );
   }
   if (s.burn_rate) {
@@ -380,13 +512,32 @@ function buildTooltip(s: GaugeSnapshot | undefined, err: string | undefined): vs
       `- Burn rate: **${fmtTokens(s.burn_rate.agy_tokens_per_hour)}/h** · ETA: **${mdEscape(s.burn_rate.agy_eta_label ?? "—")}**\n`,
     );
   }
-  md.appendMarkdown(`- Economizado: **+${fmtTokens(s.today_saved_tokens)}** (terminal ${fmtTokens(s.today_terminal_saved_tokens)} + OpenCode ${fmtTokens(s.today_opencode_saved_tokens)})\n\n`);
-
-  const oc = s.opencode_stats || ({} as OpenCodeTodayStats);
-  md.appendMarkdown(`**OpenCode** ${zoneEmoji(s.opencode_zone)} ${mdEscape(s.opencode_health?.status ?? s.opencode_zone)}\n\n`);
   md.appendMarkdown(
-    `- Ativos: **${fmtTokens(oc.total_active_tokens ?? 0)}** · Input ${fmtTokens(oc.input_tokens ?? 0)} · Output ${fmtTokens(oc.output_tokens ?? 0)} · Cost $${Number(oc.cost ?? 0).toFixed(4)}\n\n`,
+    `- Economizado: **+${fmtTokens(s.today_saved_tokens)}** (terminal ${fmtTokens(s.today_terminal_saved_tokens)} + OpenCode ${fmtTokens(s.today_opencode_saved_tokens)})\n\n`,
   );
+
+  const oc = (s.opencode_stats ?? {}) as Partial<OpenCodeTodayStats>;
+  const ocStatusLabel = !ocEnabled
+    ? "disabled"
+    : !ocInstalled
+      ? "unavailable"
+      : ocInCooldown
+        ? `429 (${s.opencode_health?.cooldown_remaining_label ?? "?"})`
+        : !ocAvailable
+          ? "stats indisponível/inválido"
+          : (s.opencode_health?.status ?? "healthy");
+  md.appendMarkdown(`**OpenCode** ${zoneEmoji(s.opencode_zone)} ${mdEscape(ocStatusLabel)}\n\n`);
+  if (!ocEnabled) {
+    md.appendMarkdown(`- OpenCode desativado\n\n`);
+  } else if (!ocInstalled) {
+    md.appendMarkdown(`- OpenCode não encontrado\n\n`);
+  } else if (!ocAvailable) {
+    md.appendMarkdown(`- stats indisponível/inválido\n\n`);
+  } else {
+    md.appendMarkdown(
+      `- Ativos: **${fmtTokens(oc.total_active_tokens ?? 0)}** · Input ${fmtTokens(oc.input_tokens ?? 0)} · Output ${fmtTokens(oc.output_tokens ?? 0)} · Cost $${Number(oc.cost ?? 0).toFixed(4)}\n\n`,
+    );
+  }
 
   md.appendMarkdown("---\n\n");
   md.appendMarkdown(
@@ -513,6 +664,7 @@ async function showMenu(): Promise<void> {
 }
 
 function openPanel(_context?: vscode.ExtensionContext): void {
+  if (disposed) return;
   if (panel) {
     panel.reveal(vscode.ViewColumn.Beside, true);
     postToPanel(lastSnapshot, lastError);
@@ -524,12 +676,14 @@ function openPanel(_context?: vscode.ExtensionContext): void {
     { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
     { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] },
   );
-  panel.webview.html = buildCockpitWebviewHtml(nonce(), panel.webview.cspSource);
+  panelHtml = buildCockpitWebviewHtml(nonce(), panel.webview.cspSource);
+  panel.webview.html = panelHtml;
   panel.onDidDispose(() => {
     panel = undefined;
+    panelHtml = undefined;
   });
   panel.webview.onDidReceiveMessage(async (msg) => {
-    if (!msg || typeof msg !== "object") return;
+    if (disposed || !msg || typeof msg !== "object") return;
     if (msg.type === "ready") {
       postToPanel(lastSnapshot, lastError);
       return;
@@ -550,8 +704,12 @@ function openPanel(_context?: vscode.ExtensionContext): void {
 }
 
 function postToPanel(snapshot: GaugeSnapshot | undefined, err: string | undefined): void {
-  if (!panel) return;
-  void panel.webview.postMessage({ type: "snapshot", snapshot: snapshot ?? null, error: err ?? null });
+  if (disposed || !panel) return;
+  try {
+    void panel.webview.postMessage({ type: "snapshot", snapshot: snapshot ?? null, error: err ?? null });
+  } catch {
+    // Ignore postMessage errors during panel disposal
+  }
 }
 
 function nonce(): string {
