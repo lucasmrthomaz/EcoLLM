@@ -12,6 +12,8 @@ ui/node_modules/
 # IDE extension build artifacts (ide-extension/ecollm-statusbar.vsix is tracked)
 ide-extension/node_modules/
 ide-extension/dist/
+ide-extension/out/
+ide-extension/.vscode-test/
 
 # OS / Editor
 .DS_Store

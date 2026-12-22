@@ -46,6 +46,7 @@ export type WindowMetrics = {
   agy_exact_telemetry: boolean;
   agy_models: AgyModelUsage[];
   oc_window_tokens: number;
+  agy_skipped_corrupted_lines?: number;
 };
 
 export type BurnRateMetrics = {
@@ -98,6 +99,9 @@ export type OpenCodeHealthSnapshot = {
 export type GaugeSnapshot = {
   daily_quota_tokens: number;
   agy_quota_calibrated?: boolean;
+  agy_mode?: string;
+  warnings?: string[];
+  errors?: string[];
   antigravity_transcript_tokens_today: number;
   antigravity_conversations_today: number;
   today_antigravity_used_tokens: number;
@@ -117,6 +121,8 @@ export type GaugeSnapshot = {
   opencode_zone: string;
   agy_window_hours?: number;
   oc_window_hours?: number;
+  agy_resets_in_secs?: number | null;
+  oc_resets_in_secs?: number | null;
   agy_resets_in?: string | null;
   oc_resets_in?: string | null;
   combined_total_tokens: number;
@@ -508,23 +514,42 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
     }
     if (!s) return;
 
-    const agyTokensMode = s.daily_quota_tokens === 0 || s.zone === "tokens";
-    const agyColor = zoneColor(s.zone);
-    const ocColor = zoneColor(s.opencode_zone);
+    const agyTokensMode =
+      s.daily_quota_tokens === 0 || s.zone === "tokens" || s.agy_mode === "tokens_reais";
+    const agyColor = zoneColor(agyTokensMode ? "tokens" : s.zone);
     const health = s.opencode_health;
+    const oc = (s.opencode_stats ?? {}) as Partial<OpenCodeTodayStats>;
+    const ocEnabled = s.opencode_enabled !== false;
+    const ocInstalled = Boolean(s.opencode_installed);
+    const ocInCooldown = Boolean(ocEnabled && ocInstalled && health?.in_cooldown);
+    const ocAvailable = Boolean(oc.available);
+
+    const ocColor = !ocEnabled || !ocInstalled
+      ? zoneColor("tokens")
+      : ocInCooldown
+        ? "#ef4444"
+        : zoneColor(s.opencode_zone ?? "free");
 
     // Chip header
     if (chip && chipArc && chipNeedle && chipLabel) {
       chip.style.setProperty("--chip-color", agyColor);
-      const chipPct = agyTokensMode ? (s.today_antigravity_used_tokens > 0 ? 35 : 0) : s.used_percent;
+      const chipPct = agyTokensMode
+        ? (s.today_antigravity_used_tokens > 0 ? 35 : 0)
+        : (s.used_percent ?? 0);
       setArc(chipArc, chipPct, 10, agyColor);
       setNeedle(chipNeedle, chipPct);
-      const ocTag = health?.in_cooldown
-        ? `OC 429 (${health.cooldown_remaining_label ?? "?"})`
-        : `OC ${Math.round(s.opencode_offload_percent)}%`;
+      const ocTag = !ocEnabled
+        ? "OC off"
+        : !ocInstalled
+          ? "OC n/a"
+          : ocInCooldown
+            ? `OC 429 (${health?.cooldown_remaining_label ?? "?"})`
+            : !ocAvailable
+              ? "OC --"
+              : `OC ${Math.round(s.opencode_offload_percent ?? 0)}%`;
       const agyChipTxt = agyTokensMode
         ? `AGY ${fmtTokens(s.window?.agy_window_tokens ?? s.today_antigravity_used_tokens)}`
-        : `AGY ${Math.round(s.remaining_percent)}%`;
+        : `AGY ${Math.round(s.remaining_percent ?? 0)}%`;
       chipLabel.textContent = `${agyChipTxt} · ${ocTag} · +${fmtTokens(s.today_saved_tokens)}`;
     }
 
@@ -533,30 +558,47 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
       const el = byId(id);
       if (el) el.textContent = text;
     };
-    setText("zonePill", agyTokensMode ? "tokens" : s.zone);
-    setText("profilePill", `perfil: ${s.profile}`);
+    const agyExactTokens = s.window?.agy_window_tokens ?? s.today_antigravity_used_tokens ?? 0;
     const tokTag = s.window?.agy_exact_telemetry ? "tokens: exatos" : "tokens: est.";
+
+    setText("zonePill", agyTokensMode ? "Tokens Reais" : (s.zone ?? "--"));
+    setText("profilePill", `perfil: ${s.profile ?? "balanced"}`);
     const quotaTag = agyTokensMode
-      ? "modo: tokens"
+      ? "modo: Tokens Reais"
       : s.agy_quota_calibrated
         ? "cota: calibrada"
         : "cota: estimada";
     setText("telemetryPill", `${tokTag} · ${quotaTag}`);
-    const hStatus = health?.in_cooldown
-      ? `OC: 429 (${health.cooldown_remaining_label ?? "?"})`
-      : `OC: ${health?.status ?? (s.opencode_enabled ? "ok" : "off")}`;
-    setText("healthPill", hStatus);
 
-    // Cooldown banner
-    if (health?.in_cooldown) {
+    // Strict 5-level OpenCode precedence
+    let healthText: string;
+    let ocZoneText: string;
+    if (!ocEnabled) {
+      healthText = "OC: disabled";
+      ocZoneText = "off";
+      cooldownBanner.hidden = true;
+    } else if (!ocInstalled) {
+      healthText = "OC: unavailable";
+      ocZoneText = "ausente";
+      cooldownBanner.hidden = true;
+    } else if (ocInCooldown) {
+      healthText = `OC: 429 (${health?.cooldown_remaining_label ?? "?"})`;
+      ocZoneText = "429";
       cooldownBanner.hidden = false;
-      cooldownDetail.textContent = ` · volta em ${health.cooldown_remaining_label ?? "?"} (${health.cooldown_reason ?? "limite atingido"})`;
+      cooldownDetail.textContent = ` · volta em ${health?.cooldown_remaining_label ?? "?"} (${health?.cooldown_reason ?? "limite atingido"})`;
+    } else if (!ocAvailable) {
+      healthText = `OC: ${health?.status && health.status !== "healthy" ? health.status : "unavailable"}`;
+      ocZoneText = s.opencode_zone || "--";
+      cooldownBanner.hidden = true;
     } else {
+      healthText = `OC: ${health?.status || "healthy"}`;
+      ocZoneText = s.opencode_zone || "free";
       cooldownBanner.hidden = true;
     }
+    setText("healthPill", healthText);
 
     // Antigravity gauge
-    setText("agyZonePill", agyTokensMode ? "tokens" : s.zone);
+    setText("agyZonePill", agyTokensMode ? "Tokens Reais" : (s.zone ?? "--"));
     setText(
       "agySub",
       `janela ${s.agy_window_hours ?? 5}h · ${s.agy_resets_in ? `renova em ${s.agy_resets_in}` : "aguardando uso"}`,
@@ -565,30 +607,36 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
       ? s.today_antigravity_used_tokens > 0
         ? 35
         : 0
-      : s.used_percent;
+      : (s.used_percent ?? 0);
     setArc(root.querySelector<SVGPathElement>("#agyArc")!, agyGaugePct, 90, agyColor);
     setNeedle(root.querySelector<SVGGElement>("#agyNeedle")!, agyGaugePct);
     const ghostEl = root.querySelector<SVGGElement>("#agyGhost");
     if (ghostEl) ghostEl.style.display = agyTokensMode ? "none" : "";
-    setGhostDot(root.querySelector<SVGCircleElement>("#agyGhostDot")!, s.without_ecollm_percent);
+    setGhostDot(root.querySelector<SVGCircleElement>("#agyGhostDot")!, s.without_ecollm_percent ?? 0);
     if (agyTokensMode) {
-      setText(
-        "agyRemain",
-        fmtTokens(s.window?.agy_window_tokens ?? s.today_antigravity_used_tokens),
-      );
-      setText(
-        "agyResetLabel",
-        s.agy_resets_in ? `ativos na janela · renova ${s.agy_resets_in}` : "ativos na janela (sem teto)",
-      );
-    } else {
-      setText("agyRemain", fmtPct(s.remaining_percent, 0));
-      const calLabel = s.agy_quota_calibrated ? "calibrado" : "estimado · calibre em Controles";
+      setText("agyRemain", fmtTokens(agyExactTokens));
       setText(
         "agyResetLabel",
         s.agy_resets_in
-          ? `restante (${calLabel}) · renova ${s.agy_resets_in}`
-          : `quota restante (${calLabel})`,
+          ? `Tokens Reais na janela (sem cota inventada) · renova ${s.agy_resets_in}`
+          : "Tokens Reais na janela (sem cota inventada)",
       );
+    } else {
+      setText("agyRemain", fmtPct(s.remaining_percent, 0));
+      if (s.agy_quota_calibrated) {
+        const tokLbl = s.window?.agy_exact_telemetry === false ? "tokens est." : "tokens exatos";
+        setText(
+          "agyResetLabel",
+          `cota calibrada · ${tokLbl}: ${fmtTokens(agyExactTokens)}${s.agy_resets_in ? ` · renova ${s.agy_resets_in}` : ""}`,
+        );
+      } else {
+        setText(
+          "agyResetLabel",
+          s.agy_resets_in
+            ? `restante (estimado · calibre em Controles) · renova ${s.agy_resets_in}`
+            : "quota restante (estimado · calibre em Controles)",
+        );
+      }
     }
     setText("agyBurn", `${fmtTokens(s.burn_rate?.agy_tokens_per_hour ?? 0)}/h`);
     setText("agyEta", s.burn_rate?.agy_eta_label ?? "—");
@@ -600,40 +648,60 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
     setText("agyCache", fmtTokens(s.window?.agy_window_cache_read_tokens ?? 0));
     setText(
       "agyConvs",
-      `${s.window?.agy_window_steps ?? 0} / ${s.window?.agy_window_conversations ?? s.antigravity_conversations_today}`,
+      `${s.window?.agy_window_steps ?? 0} / ${s.window?.agy_window_conversations ?? s.antigravity_conversations_today ?? 0}`,
     );
 
-    // OpenCode gauge
-    const oc = s.opencode_stats;
-    setText("ocZonePill", health?.in_cooldown ? "429" : s.opencode_zone);
-    setText(
-      "ocSub",
-      s.oc_resets_in
-        ? `janela ${s.oc_window_hours ?? 5}h · renova em ${s.oc_resets_in}`
-        : "opencode stats --json",
-    );
-    const ocPct = s.opencode_used_percent ?? (oc.total_active_tokens > 0 ? 35 : 0);
+    // OpenCode gauge (strict 5-level precedence)
+    setText("ocZonePill", ocZoneText);
+    const ocTotalActive = oc.total_active_tokens ?? 0;
+    let ocPct = 0;
+    if (!ocEnabled) {
+      setText("ocSub", "OpenCode desativado");
+      setText("ocRemain", "--");
+      setText("ocCap", "desativado");
+    } else if (!ocInstalled) {
+      setText("ocSub", "OpenCode não encontrado");
+      setText("ocRemain", "--");
+      setText("ocCap", "indisponível");
+    } else if (ocInCooldown && !ocAvailable) {
+      setText("ocSub", "stats indisponível/inválido");
+      setText("ocRemain", "--");
+      setText("ocCap", "cooldown 429");
+    } else if (!ocAvailable) {
+      setText("ocSub", "stats indisponível/inválido");
+      setText("ocRemain", "--");
+      setText("ocCap", "indisponível");
+    } else {
+      setText(
+        "ocSub",
+        s.oc_resets_in
+          ? `janela ${s.oc_window_hours ?? 5}h · renova em ${s.oc_resets_in}`
+          : "opencode stats --json",
+      );
+      ocPct = s.opencode_used_percent ?? (ocTotalActive > 0 ? 35 : 0);
+      setText(
+        "ocRemain",
+        s.opencode_remaining_percent != null
+          ? fmtPct(s.opencode_remaining_percent, 0)
+          : fmtTokens(ocTotalActive),
+      );
+      setText(
+        "ocCap",
+        s.opencode_daily_quota_tokens > 0 ? "quota restante" : "ativos hoje (Free)",
+      );
+    }
+
     setArc(root.querySelector<SVGPathElement>("#ocArc")!, ocPct, 90, ocColor);
     setNeedle(root.querySelector<SVGGElement>("#ocNeedle")!, ocPct);
-    setText(
-      "ocRemain",
-      s.opencode_remaining_percent != null
-        ? fmtPct(s.opencode_remaining_percent, 0)
-        : fmtTokens(oc.total_active_tokens),
-    );
-    setText(
-      "ocCap",
-      s.opencode_daily_quota_tokens > 0 ? "quota restante" : "ativos hoje (Free)",
-    );
-    setText("ocInput", fmtTokens(oc.input_tokens));
-    setText("ocOutput", fmtTokens(oc.output_tokens));
-    setText("ocReasoning", fmtTokens(oc.reasoning_tokens));
-    setText("ocCache", fmtTokens(oc.cache_read_tokens));
-    setText("ocSteps", String(oc.steps ?? 0));
-    setText("ocCost", `$${Number(oc.cost ?? 0).toFixed(4)}`);
+    setText("ocInput", ocAvailable ? fmtTokens(oc.input_tokens) : "--");
+    setText("ocOutput", ocAvailable ? fmtTokens(oc.output_tokens) : "--");
+    setText("ocReasoning", ocAvailable ? fmtTokens(oc.reasoning_tokens) : "--");
+    setText("ocCache", ocAvailable ? fmtTokens(oc.cache_read_tokens) : "--");
+    setText("ocSteps", ocAvailable ? String(oc.steps ?? 0) : "--");
+    setText("ocCost", ocAvailable ? `$${Number(oc.cost ?? 0).toFixed(4)}` : "--");
 
     const modelsEl = byId("ocModels")!;
-    if (oc.models && oc.models.length > 0) {
+    if (ocAvailable && Array.isArray(oc.models) && oc.models.length > 0) {
       modelsEl.innerHTML = oc.models
         .slice(0, 3)
         .map((m) => {
@@ -715,10 +783,10 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
     }
 
     // Sync controls inputs (only when not actively focused)
-    if (document.activeElement !== profileSelect) profileSelect.value = s.profile;
-    if (document.activeElement !== ocSelect) ocSelect.value = String(s.opencode_enabled);
-    if (document.activeElement !== quotaAgy) quotaAgy.value = String(s.daily_quota_tokens);
-    if (document.activeElement !== quotaOc) quotaOc.value = String(s.opencode_daily_quota_tokens);
+    if (document.activeElement !== profileSelect) profileSelect.value = s.profile ?? "balanced";
+    if (document.activeElement !== ocSelect) ocSelect.value = String(Boolean(s.opencode_enabled));
+    if (document.activeElement !== quotaAgy) quotaAgy.value = String(s.daily_quota_tokens ?? 0);
+    if (document.activeElement !== quotaOc) quotaOc.value = String(s.opencode_daily_quota_tokens ?? 0);
   };
 
   const runAction = async (label: string, fn: () => Promise<GaugeSnapshot | void>) => {
