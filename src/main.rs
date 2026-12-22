@@ -336,14 +336,20 @@ fn main() {
             let data_dir = resolve_data_dir();
             let mut cfg = load_config(&data_dir);
             if let Some(p) = profile {
-                cfg.profile = p;
+                cfg.apply_profile(p);
                 if let Err(e) = save_config(&data_dir, &cfg) {
                     eprintln!("ecollm: failed to save config: {e}");
                     process::exit(1);
                 }
-                println!("EcoLLM profile set to: {}", cfg.profile);
+                println!(
+                    "EcoLLM profile set to: {} (enforce_delegation={}, direct_edit_max_lines={})",
+                    cfg.profile, cfg.opencode.enforce_delegation, cfg.opencode.direct_edit_max_lines
+                );
             } else {
-                println!("Current EcoLLM profile: {}", cfg.profile);
+                println!(
+                    "Current EcoLLM profile: {} (enforce_delegation={}, direct_edit_max_lines={})",
+                    cfg.profile, cfg.opencode.enforce_delegation, cfg.opencode.direct_edit_max_lines
+                );
             }
             0
         }

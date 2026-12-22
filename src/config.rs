@@ -107,6 +107,32 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    /// Applies a profile end-to-end across both terminal compression and
+    /// OpenCode delegation enforcement so every profile has an immediate,
+    /// verifiable behavioral effect.
+    pub fn apply_profile(&mut self, profile: Profile) {
+        self.profile = profile;
+        match profile {
+            Profile::Passthrough => {
+                self.opencode.enforce_delegation = false;
+            }
+            Profile::Balanced => {
+                self.opencode.enforce_delegation = true;
+                self.opencode.direct_edit_limit = 0;
+                self.opencode.direct_edit_max_lines = 15;
+                self.opencode.max_summary_chars = 12_000;
+            }
+            Profile::Aggressive => {
+                self.opencode.enforce_delegation = true;
+                self.opencode.direct_edit_limit = 0;
+                self.opencode.direct_edit_max_lines = 0;
+                self.opencode.max_summary_chars = 6_000;
+            }
+        }
+    }
+}
+
 pub fn resolve_data_dir() -> PathBuf {
     if let Ok(dir) = env::var("ECOLLM_DATA_DIR") {
         let trimmed = dir.trim();

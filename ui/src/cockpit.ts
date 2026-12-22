@@ -394,9 +394,9 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
       <section class="settings">
         <label class="field">Perfil
           <select id="profileSelect">
-            <option value="balanced">balanced</option>
-            <option value="aggressive">aggressive</option>
-            <option value="passthrough">passthrough</option>
+            <option value="balanced">balanced · compressão + delega &gt;15 linhas</option>
+            <option value="aggressive">aggressive · compressão máx. + delega tudo</option>
+            <option value="passthrough">passthrough · sem compressão e sem bloqueio</option>
           </select>
         </label>
         <label class="field">OpenCode
