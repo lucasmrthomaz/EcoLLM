@@ -1,5 +1,7 @@
 # EcoLLM — Token Saver for Antigravity
 
+1st of all, you need installed OpenCode to extension/plugin works correctly.
+
 EcoLLM is a high-performance Rust CLI and Antigravity Plugin that reduces LLM token consumption by transparently compressing noisy terminal outputs, preserving errors/stacktraces, caching raw outputs for on-demand inspection, and providing zero-token inline telemetry.
 
 ## Features
