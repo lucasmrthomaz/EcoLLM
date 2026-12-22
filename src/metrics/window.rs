@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 pub struct QuotaWindows {
     pub agy_window_start: Option<String>,
     pub oc_window_start: Option<String>,
+    /// True when `agy_window_start` was explicitly calibrated from the IDE's
+    /// "View Usage" reset timer and must not be snapped earlier by local logs.
+    #[serde(default)]
+    pub agy_window_pinned: bool,
 }
 
 pub fn quota_windows_path(data_dir: &Path) -> PathBuf {
@@ -47,6 +51,7 @@ pub fn window_remaining_secs(
 
 fn update_window(
     start_field: &mut Option<String>,
+    pinned: &mut bool,
     used: usize,
     hours: u64,
     now: DateTime<Utc>,
@@ -67,14 +72,19 @@ fn update_window(
         if expired {
             let anchor = valid_first.unwrap_or(now);
             *start_field = Some(anchor.to_rfc3339());
+            if *pinned {
+                *pinned = false;
+            }
             *dirty = true;
-        } else if let (Some(current_start), Some(first_ev)) =
-            (parse_window_start(start_field), valid_first)
-        {
-            // If we discovered an earlier real event inside the active window, align to it.
-            if first_ev < current_start {
-                *start_field = Some(first_ev.to_rfc3339());
-                *dirty = true;
+        } else if !*pinned {
+            if let (Some(current_start), Some(first_ev)) =
+                (parse_window_start(start_field), valid_first)
+            {
+                // If we discovered an earlier real event inside the active window, align to it.
+                if first_ev < current_start {
+                    *start_field = Some(first_ev.to_rfc3339());
+                    *dirty = true;
+                }
             }
         }
     }
@@ -118,14 +128,17 @@ pub fn update_and_get_window_resets_detailed(
 
     let agy_resets = update_window(
         &mut windows.agy_window_start,
+        &mut windows.agy_window_pinned,
         agy_used,
         agy_hours,
         now,
         agy_first_event,
         &mut dirty,
     );
+    let mut oc_pinned = false;
     let oc_resets = update_window(
         &mut windows.oc_window_start,
+        &mut oc_pinned,
         oc_used,
         oc_hours,
         now,
@@ -153,5 +166,82 @@ pub fn format_duration_hm(secs: u64) -> String {
         format!("{hours}h {minutes}m")
     } else {
         format!("{minutes}m")
+    }
+}
+
+/// Parses a compact duration string such as `"4h 7m"`, `"4h7m"`, `"45m"`, `"2h"`,
+/// or plain minutes `"247"` into seconds.
+pub fn parse_duration_hm(input: &str) -> Option<u64> {
+    let trimmed = input.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Pure integer -> treat as minutes
+    if let Ok(mins) = trimmed.parse::<u64>() {
+        return Some(mins * 60);
+    }
+
+    let mut total_secs: u64 = 0;
+    let mut matched = false;
+    let mut num_buf = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+        } else if ch == 'h' || ch == 'm' || ch == 's' {
+            let val = num_buf.parse::<u64>().ok()?;
+            num_buf.clear();
+            matched = true;
+            match ch {
+                'h' => total_secs += val * 3600,
+                'm' => total_secs += val * 60,
+                's' => total_secs += val,
+                _ => {}
+            }
+        } else if ch.is_ascii_whitespace() {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    if !num_buf.is_empty() {
+        return None;
+    }
+    if matched { Some(total_secs) } else { None }
+}
+
+/// Pins the Antigravity rolling window start so that it resets in `resets_in_secs`.
+pub fn pin_agy_window_resets_in(
+    data_dir: &Path,
+    resets_in_secs: u64,
+    agy_hours: u64,
+) -> io::Result<DateTime<Utc>> {
+    let mut windows = load_quota_windows(data_dir);
+    let now = Utc::now();
+    let window_secs = agy_hours.max(1) * 3600;
+    let clamped_rem = resets_in_secs.min(window_secs);
+    let elapsed_secs = window_secs.saturating_sub(clamped_rem);
+    let anchor = now - Duration::seconds(elapsed_secs as i64);
+    windows.agy_window_start = Some(anchor.to_rfc3339());
+    windows.agy_window_pinned = true;
+    save_quota_windows(data_dir, &windows)?;
+    Ok(anchor)
+}
+
+/// Returns the pinned Antigravity window start if active and not yet expired.
+pub fn get_pinned_agy_window_start(
+    data_dir: &Path,
+    agy_hours: u64,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let windows = load_quota_windows(data_dir);
+    if !windows.agy_window_pinned {
+        return None;
+    }
+    let start = parse_window_start(&windows.agy_window_start)?;
+    let end = start + Duration::hours(agy_hours.max(1) as i64);
+    if now < end {
+        Some(start)
+    } else {
+        None
     }
 }

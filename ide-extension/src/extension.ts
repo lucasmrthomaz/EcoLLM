@@ -57,6 +57,7 @@ type OpenCodeHealthSnapshot = {
 
 type GaugeSnapshot = {
   daily_quota_tokens: number;
+  agy_quota_calibrated?: boolean;
   antigravity_transcript_tokens_today: number;
   antigravity_conversations_today: number;
   today_antigravity_used_tokens: number;
@@ -98,6 +99,9 @@ type CockpitPatch = {
   set_opencode_enabled?: boolean;
   set_daily_quota_tokens?: number;
   set_opencode_daily_quota_tokens?: number;
+  set_agy_preset?: string;
+  calibrate_agy_remaining_pct?: number;
+  calibrate_agy_resets_in?: string;
   reset_cooldown?: boolean;
   reset_windows?: boolean;
 };
@@ -234,8 +238,25 @@ async function applyPatch(patch: CockpitPatch): Promise<void> {
   if (typeof patch.set_opencode_enabled === "boolean") {
     await execFileText(bin, ["opencode", patch.set_opencode_enabled ? "on" : "off"], 20000);
   }
-  if (typeof patch.set_daily_quota_tokens === "number" && patch.set_daily_quota_tokens > 0) {
+  if (typeof patch.set_daily_quota_tokens === "number" && patch.set_daily_quota_tokens >= 0) {
     await execFileText(bin, ["gauge", "set", "--agy-quota", String(Math.round(patch.set_daily_quota_tokens))], 20000);
+  }
+  if (
+    patch.set_agy_preset ||
+    typeof patch.calibrate_agy_remaining_pct === "number" ||
+    patch.calibrate_agy_resets_in
+  ) {
+    const calArgs = ["gauge", "calibrate"];
+    if (patch.set_agy_preset) {
+      calArgs.push("--preset", patch.set_agy_preset);
+    }
+    if (typeof patch.calibrate_agy_remaining_pct === "number") {
+      calArgs.push("--remaining", String(patch.calibrate_agy_remaining_pct));
+    }
+    if (patch.calibrate_agy_resets_in) {
+      calArgs.push("--resets-in", patch.calibrate_agy_resets_in);
+    }
+    await execFileText(bin, calArgs, 20000);
   }
   if (typeof patch.set_opencode_daily_quota_tokens === "number" && patch.set_opencode_daily_quota_tokens >= 0) {
     await execFileText(bin, ["gauge", "set", "--oc-quota", String(Math.round(patch.set_opencode_daily_quota_tokens))], 20000);
@@ -267,7 +288,7 @@ function fmtPct(n: number | null | undefined, digits = 0): string {
 function zoneEmoji(zone: string): string {
   if (zone === "amber") return "🟡";
   if (zone === "red") return "🔴";
-  if (zone === "free") return "🟦";
+  if (zone === "free" || zone === "tokens") return "🟦";
   return "🟢";
 }
 
@@ -278,18 +299,22 @@ function bar(pct: number, width = 10): string {
 }
 
 function renderStatus(s: GaugeSnapshot): void {
+  const tokensMode = s.daily_quota_tokens === 0 || s.zone === "tokens";
   const rem = Math.round(s.remaining_percent ?? 0);
   const off = Math.round(s.opencode_offload_percent ?? 0);
   const inCd = s.opencode_health?.in_cooldown;
   const ocPart = inCd
     ? `$(warning) OC 429 (${s.opencode_health?.cooldown_remaining_label ?? "?"})`
     : `OC ${off}%`;
-  statusItem.text = `$(dashboard) AGY ${rem}% · ${ocPart} · +${fmtTokens(s.today_saved_tokens)}`;
+  const agyPart = tokensMode
+    ? `AGY ${fmtTokens(s.window?.agy_window_tokens ?? s.today_antigravity_used_tokens)}`
+    : `AGY ${rem}%`;
+  statusItem.text = `$(dashboard) ${agyPart} · ${ocPart} · +${fmtTokens(s.today_saved_tokens)}`;
 
-  if (s.zone === "red" || inCd) {
+  if ((!tokensMode && s.zone === "red") || inCd) {
     statusItem.color = undefined;
     statusItem.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
-  } else if (s.zone === "amber") {
+  } else if (!tokensMode && s.zone === "amber") {
     statusItem.color = undefined;
     statusItem.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
   } else {
@@ -335,13 +360,21 @@ function buildTooltip(s: GaugeSnapshot | undefined, err: string | undefined): vs
     );
   }
 
-  const telemetryTag = s.window?.agy_exact_telemetry ? "exata" : "estimada";
-  md.appendMarkdown(`**Antigravity** ${zoneEmoji(s.zone)} ${mdEscape(s.zone)} · _telemetria ${telemetryTag}_\n\n`);
-  md.appendMarkdown(`\`${bar(s.used_percent)}\` ${fmtPct(s.used_percent, 1)} usado\n\n`);
+  const tokensMode = s.daily_quota_tokens === 0 || s.zone === "tokens";
+  const telemetryTag = s.window?.agy_exact_telemetry ? "tokens exatos" : "tokens estimados";
+  const quotaTag = tokensMode ? "modo tokens" : s.agy_quota_calibrated ? "cota calibrada" : "cota estimada";
+  md.appendMarkdown(`**Antigravity** ${zoneEmoji(s.zone)} ${mdEscape(s.zone)} · _${telemetryTag} · ${quotaTag}_\n\n`);
   const agyRenew = s.agy_resets_in ? ` · Renova em ${s.agy_resets_in}` : "";
-  md.appendMarkdown(
-    `- Janela ${s.agy_window_hours ?? 5}h: **${fmtTokens(s.today_antigravity_used_tokens)}** / ${fmtTokens(s.daily_quota_tokens)} (${fmtPct(s.remaining_percent, 1)} restante)${agyRenew}\n`,
-  );
+  if (tokensMode) {
+    md.appendMarkdown(
+      `- Janela ${s.agy_window_hours ?? 5}h: **${fmtTokens(s.today_antigravity_used_tokens)}** tokens (sem teto fixo)${agyRenew}\n`,
+    );
+  } else {
+    md.appendMarkdown(`\`${bar(s.used_percent)}\` ${fmtPct(s.used_percent, 1)} usado\n\n`);
+    md.appendMarkdown(
+      `- Janela ${s.agy_window_hours ?? 5}h: **${fmtTokens(s.today_antigravity_used_tokens)}** / ${fmtTokens(s.daily_quota_tokens)} (${fmtPct(s.remaining_percent, 1)} restante)${agyRenew}\n`,
+    );
+  }
   if (s.burn_rate) {
     md.appendMarkdown(
       `- Burn rate: **${fmtTokens(s.burn_rate.agy_tokens_per_hour)}/h** · ETA: **${mdEscape(s.burn_rate.agy_eta_label ?? "—")}**\n`,
@@ -381,8 +414,13 @@ async function showMenu(): Promise<void> {
       action: "reset-cooldown",
     },
     {
+      label: "$(sync) Calibrar cota AGY (View Usage)",
+      description: "Sincronizar % restante e timer com a IDE",
+      action: "calibrate-agy",
+    },
+    {
       label: "$(dashboard) Set AGY daily quota",
-      description: s ? `${s.daily_quota_tokens} tokens` : undefined,
+      description: s ? (s.daily_quota_tokens === 0 ? "Só tokens (0)" : `${s.daily_quota_tokens} tokens`) : undefined,
       action: "set-agy",
     },
     {
@@ -419,11 +457,33 @@ async function showMenu(): Promise<void> {
       case "reset-cooldown":
         await applyPatch({ reset_cooldown: true });
         return;
+      case "calibrate-agy": {
+        const remInput = await vscode.window.showInputBox({
+          prompt: "Porcentagem restante (5h limit) exibida em View Usage da IDE (ex.: 82)",
+          placeHolder: "82",
+          validateInput: (v) =>
+            v.trim() === "" || (/^\d+(\.\d+)?$/.test(v.trim()) && Number(v) >= 0 && Number(v) <= 100)
+              ? undefined
+              : "Informe um número entre 0 e 100 (ou vazio para pular)",
+        });
+        if (remInput === undefined) return;
+        const resetsInput = await vscode.window.showInputBox({
+          prompt: "Tempo 'Resets in' exibido em View Usage da IDE (ex.: 4h 7m, 45m)",
+          placeHolder: "4h 7m",
+        });
+        if (resetsInput === undefined) return;
+        const patch: CockpitPatch = {};
+        if (remInput.trim() !== "") patch.calibrate_agy_remaining_pct = Number(remInput.trim());
+        if (resetsInput.trim() !== "") patch.calibrate_agy_resets_in = resetsInput.trim();
+        if (patch.calibrate_agy_remaining_pct == null && !patch.calibrate_agy_resets_in) return;
+        await applyPatch(patch);
+        return;
+      }
       case "set-agy": {
         const input = await vscode.window.showInputBox({
-          prompt: "Antigravity daily quota (tokens)",
-          value: String(s?.daily_quota_tokens ?? 500000),
-          validateInput: (v) => (/^\d+$/.test(v) && Number(v) > 0 ? undefined : "Enter a positive integer"),
+          prompt: "Antigravity 5h quota (tokens). Use 0 for tokens-only mode.",
+          value: String(s?.daily_quota_tokens ?? 5500000),
+          validateInput: (v) => (/^\d+$/.test(v) ? undefined : "Enter a non-negative integer (0 = tokens-only)"),
         });
         if (!input) return;
         await applyPatch({ set_daily_quota_tokens: Number(input) });

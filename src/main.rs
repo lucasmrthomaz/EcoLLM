@@ -145,7 +145,7 @@ enum Commands {
 enum GaugeAction {
     /// Set daily token quotas and rolling quota-window lengths
     Set {
-        /// Antigravity daily quota in tokens
+        /// Antigravity 5h quota in tokens (0 = tokens-only mode without fixed cap)
         #[arg(long)]
         agy_quota: Option<usize>,
         /// OpenCode daily quota in tokens (0 = Free)
@@ -160,6 +160,18 @@ enum GaugeAction {
         /// Delete persisted rolling-window starts (resets both windows)
         #[arg(long)]
         reset_windows: bool,
+    },
+    /// Calibrate Antigravity 5h quota ceiling and reset timer from IDE "View Usage"
+    Calibrate {
+        /// Remaining percentage shown in Antigravity IDE View Usage (e.g. 82)
+        #[arg(long)]
+        remaining: Option<f64>,
+        /// Reset countdown shown in Antigravity IDE View Usage (e.g. "4h 7m", "45m")
+        #[arg(long)]
+        resets_in: Option<String>,
+        /// Plan preset: tokens (0), free (1.5M), pro (5.5M), ultra (20M)
+        #[arg(long)]
+        preset: Option<String>,
     },
 }
 
@@ -644,7 +656,8 @@ fn main() {
                 }) => {
                     let mut cfg = load_config(&data_dir);
                     if let Some(q) = agy_quota {
-                        cfg.daily_quota_tokens = q.max(1);
+                        cfg.daily_quota_tokens = q;
+                        cfg.agy_quota_calibrated = q > 0;
                     }
                     if let Some(q) = oc_quota {
                         cfg.opencode_daily_quota_tokens = q;
@@ -669,6 +682,47 @@ fn main() {
                                 );
                             }
                         }
+                    }
+                    let (snapshot, _concise) = mcp::build_gauge_json();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&snapshot)
+                            .unwrap_or_else(|_| "{}".to_string())
+                    );
+                    0
+                }
+                Some(GaugeAction::Calibrate {
+                    remaining,
+                    resets_in,
+                    preset,
+                }) => {
+                    let mut cfg = load_config(&data_dir);
+                    if let Some(ref p) = preset {
+                        if let Err(e) = metrics::apply_agy_preset(&mut cfg, p) {
+                            eprintln!("ecollm: {e}");
+                            process::exit(1);
+                        }
+                    }
+                    if remaining.is_some() || resets_in.is_some() {
+                        match metrics::calibrate_agy_quota(
+                            &data_dir,
+                            &mut cfg,
+                            remaining,
+                            resets_in.as_deref(),
+                        ) {
+                            Ok(note) => eprintln!("ecollm: calibrated ({note})"),
+                            Err(e) => {
+                                eprintln!("ecollm: {e}");
+                                process::exit(1);
+                            }
+                        }
+                    } else if preset.is_none() {
+                        eprintln!("ecollm: provide --remaining <pct>, --resets-in <dur>, or --preset <tokens|free|pro|ultra>");
+                        process::exit(1);
+                    }
+                    if let Err(e) = save_config(&data_dir, &cfg) {
+                        eprintln!("ecollm: failed to save config: {e}");
+                        process::exit(1);
                     }
                     let (snapshot, _concise) = mcp::build_gauge_json();
                     println!(

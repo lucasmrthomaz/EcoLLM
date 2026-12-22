@@ -5,8 +5,9 @@ pub mod window;
 
 #[allow(unused_imports)]
 pub use gauge::{
-    build_gauge_snapshot, build_gauge_snapshot_with_sources, build_sparkline_buckets,
-    compute_burn_rate, BurnRateMetrics, GaugeSnapshot, SparklineBucket, WindowMetrics,
+    apply_agy_preset, build_gauge_snapshot, build_gauge_snapshot_with_sources,
+    build_sparkline_buckets, calibrate_agy_quota, compute_burn_rate, BurnRateMetrics,
+    GaugeSnapshot, SparklineBucket, WindowMetrics,
 };
 #[allow(unused_imports)]
 pub use store::{
@@ -21,8 +22,9 @@ pub use transcript::{
 };
 #[allow(unused_imports)]
 pub use window::{
-    format_duration_hm, quota_windows_path, update_and_get_window_resets,
-    update_and_get_window_resets_detailed, QuotaWindows,
+    format_duration_hm, get_pinned_agy_window_start, parse_duration_hm, pin_agy_window_resets_in,
+    quota_windows_path, update_and_get_window_resets, update_and_get_window_resets_detailed,
+    QuotaWindows,
 };
 
 #[cfg(test)]
@@ -306,6 +308,7 @@ mod tests {
             &QuotaWindows {
                 agy_window_start: Some(expired.clone()),
                 oc_window_start: Some(expired),
+                agy_window_pinned: false,
             },
         )
         .unwrap();
@@ -316,6 +319,48 @@ mod tests {
         assert_eq!(format_duration_hm(4 * 3600 + 12 * 60), "4h 12m");
         assert_eq!(format_duration_hm(45 * 60), "45m");
         assert_eq!(format_duration_hm(0), "0m");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn duration_parsing_pinned_window_and_presets() {
+        assert_eq!(parse_duration_hm("4h 7m"), Some(4 * 3600 + 7 * 60));
+        assert_eq!(parse_duration_hm("4h7m"), Some(4 * 3600 + 7 * 60));
+        assert_eq!(parse_duration_hm("45m"), Some(45 * 60));
+        assert_eq!(parse_duration_hm("2h"), Some(2 * 3600));
+        assert_eq!(parse_duration_hm("247"), Some(247 * 60));
+        assert_eq!(parse_duration_hm("invalid"), None);
+        assert_eq!(parse_duration_hm(""), None);
+
+        let tmp = env::temp_dir().join(format!("ecollm_pin_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let _anchor = pin_agy_window_resets_in(&tmp, 4 * 3600 + 7 * 60, 5).unwrap();
+        let earlier_ev = Utc::now() - Duration::hours(3);
+        let (agy_rem, _, _, _) =
+            update_and_get_window_resets_detailed(&tmp, 1000, 0, 5, 5, Some(earlier_ev), None);
+        let rem = agy_rem.expect("pinned agy remaining");
+        // Must remain close to 4h 7m, NOT snapped back to 2h remaining by earlier_ev
+        assert!(rem > 4 * 3600 && rem <= 4 * 3600 + 7 * 60 + 5, "rem={rem}");
+
+        let mut cfg = Config::default();
+        assert_eq!(apply_agy_preset(&mut cfg, "pro").unwrap(), 5_500_000);
+        assert!(cfg.agy_quota_calibrated);
+        assert_eq!(apply_agy_preset(&mut cfg, "tokens").unwrap(), 0);
+        assert!(!cfg.agy_quota_calibrated);
+
+        let snap = build_gauge_snapshot_with_sources(
+            &cfg,
+            &StatsSummary::default(),
+            true,
+            None,
+            &OpenCodeTodayStats::default(),
+            1,
+            900_000,
+        );
+        assert_eq!(snap.zone, "tokens");
+        assert_eq!(snap.remaining_percent, 100.0);
 
         let _ = fs::remove_dir_all(&tmp);
     }

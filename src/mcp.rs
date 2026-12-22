@@ -188,7 +188,12 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
                             "set_profile": { "type": "string", "enum": ["balanced", "aggressive", "passthrough"] },
                             "set_opencode_enabled": { "type": "boolean" },
                             "set_daily_quota_tokens": { "type": "integer" },
-                            "set_opencode_daily_quota_tokens": { "type": "integer" }
+                            "set_opencode_daily_quota_tokens": { "type": "integer" },
+                            "set_agy_preset": { "type": "string", "enum": ["tokens", "free", "pro", "ultra"] },
+                            "calibrate_agy_remaining_pct": { "type": "number" },
+                            "calibrate_agy_resets_in": { "type": "string" },
+                            "reset_cooldown": { "type": "boolean" },
+                            "reset_windows": { "type": "boolean" }
                         }
                     },
                     "_meta": { "ui": { "visibility": ["app"] } }
@@ -214,12 +219,29 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
 }
 
 pub(crate) fn format_gauge_summary(snapshot: &crate::metrics::GaugeSnapshot) -> String {
+    let agy_part = if snapshot.daily_quota_tokens == 0 {
+        format!(
+            "Antigravity {} tok na janela (modo tokens)",
+            snapshot.today_antigravity_used_tokens
+        )
+    } else {
+        let cal = if snapshot.agy_quota_calibrated {
+            "calibrada"
+        } else {
+            "estimada"
+        };
+        format!(
+            "Antigravity {}/{} usados ({}% restante, {}, cota {})",
+            snapshot.today_antigravity_used_tokens,
+            snapshot.daily_quota_tokens,
+            (snapshot.remaining_percent * 10.0).round() / 10.0,
+            snapshot.zone,
+            cal
+        )
+    };
     format!(
-        "EcoLLM Gauge: Antigravity {}/{} usados ({}% restante, {}); OpenCode {} tok ativos ({}% offload, {}). Economizado hoje {} (terminal {} + OpenCode {}); autonomia {:.2}x. Perfil: {}.",
-        snapshot.today_antigravity_used_tokens,
-        snapshot.daily_quota_tokens,
-        (snapshot.remaining_percent * 10.0).round() / 10.0,
-        snapshot.zone,
+        "EcoLLM Gauge: {}; OpenCode {} tok ativos ({}% offload, {}). Economizado hoje {} (terminal {} + OpenCode {}); autonomia {:.2}x. Perfil: {}.",
+        agy_part,
         snapshot.opencode_stats.total_active_tokens,
         (snapshot.opencode_offload_percent * 10.0).round() / 10.0,
         snapshot.opencode_zone,
@@ -449,7 +471,34 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
                 modified = true;
             }
             if let Some(v) = args.get("set_daily_quota_tokens").and_then(|v| v.as_u64()) {
-                cfg.daily_quota_tokens = (v as usize).max(1);
+                cfg.daily_quota_tokens = v as usize;
+                cfg.agy_quota_calibrated = v > 0;
+                modified = true;
+            }
+            if let Some(preset) = args.get("set_agy_preset").and_then(|v| v.as_str()) {
+                if let Err(e) = metrics::apply_agy_preset(&mut cfg, preset) {
+                    return Ok(json!({
+                        "content": [{ "type": "text", "text": e }],
+                        "isError": true
+                    }));
+                }
+                modified = true;
+            }
+            let cal_rem = args
+                .get("calibrate_agy_remaining_pct")
+                .and_then(|v| v.as_f64());
+            let cal_resets = args
+                .get("calibrate_agy_resets_in")
+                .and_then(|v| v.as_str());
+            if cal_rem.is_some() || cal_resets.is_some() {
+                if let Err(e) =
+                    metrics::calibrate_agy_quota(&data_dir, &mut cfg, cal_rem, cal_resets)
+                {
+                    return Ok(json!({
+                        "content": [{ "type": "text", "text": e }],
+                        "isError": true
+                    }));
+                }
                 modified = true;
             }
             if let Some(v) = args

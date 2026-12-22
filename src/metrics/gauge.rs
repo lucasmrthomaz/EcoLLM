@@ -4,10 +4,11 @@ use crate::metrics::store::{
     FilterEffectiveness, MetricEntry, RecentCommandMetric, StatsSummary,
 };
 use crate::metrics::transcript::{
-    scan_antigravity_transcripts_window, AgyModelUsage, TranscriptWindowSummary,
+    scan_antigravity_transcripts_window_since, AgyModelUsage, TranscriptWindowSummary,
 };
 use crate::metrics::window::{
-    format_duration_hm, parse_window_start, update_and_get_window_resets_detailed,
+    format_duration_hm, get_pinned_agy_window_start, parse_duration_hm, parse_window_start,
+    pin_agy_window_resets_in, update_and_get_window_resets_detailed,
 };
 use crate::opencode::{OpenCodeHealthSnapshot, OpenCodeTodayStats};
 use chrono::{DateTime, Duration, Local, Utc};
@@ -53,6 +54,7 @@ pub struct SparklineBucket {
 pub struct GaugeSnapshot {
     // Antigravity (local) fields (backward-compatible)
     pub daily_quota_tokens: usize,
+    pub agy_quota_calibrated: bool,
     pub antigravity_transcript_tokens_today: usize,
     pub antigravity_conversations_today: usize,
     pub today_antigravity_used_tokens: usize,
@@ -141,10 +143,14 @@ pub fn compute_burn_rate(
     let agy_tph = agy_used as f64 / elapsed_hours;
     let oc_tph = oc_used as f64 / elapsed_hours;
 
-    let agy_remaining = agy_quota.saturating_sub(agy_used) as f64;
-    let agy_eta_minutes = if agy_tph > 1.0 && agy_remaining > 0.0 {
-        Some(((agy_remaining / agy_tph) * 60.0).round() as u64)
-    } else if agy_used >= agy_quota && agy_quota > 0 {
+    let agy_eta_minutes = if agy_quota > 0 && agy_tph > 1.0 {
+        let agy_remaining = agy_quota.saturating_sub(agy_used) as f64;
+        if agy_remaining > 0.0 {
+            Some(((agy_remaining / agy_tph) * 60.0).round() as u64)
+        } else {
+            Some(0)
+        }
+    } else if agy_quota > 0 && agy_used >= agy_quota {
         Some(0)
     } else {
         None
@@ -227,22 +233,28 @@ pub fn build_gauge_snapshot_with_sources(
     agy_convs: usize,
     agy_transcript_tokens: usize,
 ) -> GaugeSnapshot {
-    let daily_quota = cfg.daily_quota_tokens.max(1);
     let today_antigravity_used_tokens = summary.today_compressed_tokens.max(agy_transcript_tokens);
     let today_without_ecollm_tokens = today_antigravity_used_tokens + summary.today_saved_tokens;
 
-    let used_percent =
-        ((today_antigravity_used_tokens as f64 / daily_quota as f64) * 100.0).min(100.0);
-    let without_ecollm_percent =
-        ((today_without_ecollm_tokens as f64 / daily_quota as f64) * 100.0).min(100.0);
-    let remaining_percent = (100.0 - used_percent).max(0.0);
-    let zone = if remaining_percent > 45.0 {
-        "green".to_string()
-    } else if remaining_percent >= 20.0 {
-        "amber".to_string()
-    } else {
-        "red".to_string()
-    };
+    let (used_percent, without_ecollm_percent, remaining_percent, zone) =
+        if cfg.daily_quota_tokens == 0 {
+            (0.0, 0.0, 100.0, "tokens".to_string())
+        } else {
+            let daily_quota = cfg.daily_quota_tokens.max(1);
+            let used =
+                ((today_antigravity_used_tokens as f64 / daily_quota as f64) * 100.0).min(100.0);
+            let without =
+                ((today_without_ecollm_tokens as f64 / daily_quota as f64) * 100.0).min(100.0);
+            let rem = (100.0 - used).max(0.0);
+            let z = if rem > 45.0 {
+                "green".to_string()
+            } else if rem >= 20.0 {
+                "amber".to_string()
+            } else {
+                "red".to_string()
+            };
+            (used, without, rem, z)
+        };
 
     let (opencode_used_percent, opencode_remaining_percent, opencode_zone) =
         if cfg.opencode_daily_quota_tokens == 0 {
@@ -279,6 +291,7 @@ pub fn build_gauge_snapshot_with_sources(
 
     GaugeSnapshot {
         daily_quota_tokens: cfg.daily_quota_tokens,
+        agy_quota_calibrated: cfg.agy_quota_calibrated,
         antigravity_transcript_tokens_today: agy_transcript_tokens,
         antigravity_conversations_today: agy_convs,
         today_antigravity_used_tokens,
@@ -337,8 +350,9 @@ pub fn build_gauge_snapshot(
 ) -> GaugeSnapshot {
     let data_dir = crate::config::resolve_data_dir();
     let now = Utc::now();
+    let pinned_start = get_pinned_agy_window_start(&data_dir, cfg.agy_window_hours, now);
     let transcript_summary: TranscriptWindowSummary =
-        scan_antigravity_transcripts_window(&data_dir, cfg.agy_window_hours);
+        scan_antigravity_transcripts_window_since(&data_dir, cfg.agy_window_hours, pinned_start);
 
     // Prefer exact rolling-window active tokens when present, falling back to today totals
     let agy_tokens_for_gauge = if transcript_summary.window_active_tokens > 0 {
@@ -418,4 +432,104 @@ pub fn build_gauge_snapshot(
         crate::opencode::quota_guard::get_health_snapshot(&data_dir, cfg.opencode.enabled, oc_installed);
 
     snapshot
+}
+
+/// Applies a named Antigravity plan preset to `cfg`.
+pub fn apply_agy_preset(cfg: &mut Config, preset: &str) -> Result<usize, String> {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "tokens" | "none" | "off" | "0" => {
+            cfg.daily_quota_tokens = 0;
+            cfg.agy_quota_calibrated = false;
+            Ok(0)
+        }
+        "free" => {
+            cfg.daily_quota_tokens = 1_500_000;
+            cfg.agy_quota_calibrated = true;
+            Ok(1_500_000)
+        }
+        "pro" | "ai-pro" | "google-ai-pro" => {
+            cfg.daily_quota_tokens = 5_500_000;
+            cfg.agy_quota_calibrated = true;
+            Ok(5_500_000)
+        }
+        "ultra" | "ai-ultra" | "google-ai-ultra" => {
+            cfg.daily_quota_tokens = 20_000_000;
+            cfg.agy_quota_calibrated = true;
+            Ok(20_000_000)
+        }
+        other => Err(format!(
+            "Unknown preset '{other}'. Valid presets: tokens, free, pro, ultra."
+        )),
+    }
+}
+
+/// Calibrates the Antigravity 5h token ceiling and/or reset timer from the
+/// values shown in Antigravity IDE's "View Usage" popup.
+pub fn calibrate_agy_quota(
+    data_dir: &std::path::Path,
+    cfg: &mut Config,
+    remaining_pct: Option<f64>,
+    resets_in_str: Option<&str>,
+) -> Result<String, String> {
+    let mut notes: Vec<String> = Vec::new();
+    let mut pinned_start =
+        get_pinned_agy_window_start(data_dir, cfg.agy_window_hours, Utc::now());
+
+    if let Some(raw_resets) = resets_in_str {
+        let trimmed = raw_resets.trim();
+        if !trimmed.is_empty() {
+            let secs = parse_duration_hm(trimmed).ok_or_else(|| {
+                format!("Invalid duration '{trimmed}'. Examples: \"4h 7m\", \"45m\", \"2h\".")
+            })?;
+            let anchor = pin_agy_window_resets_in(data_dir, secs, cfg.agy_window_hours)
+                .map_err(|e| format!("Failed to save quota window: {e}"))?;
+            pinned_start = Some(anchor);
+            notes.push(format!("reset pinned to {}", format_duration_hm(secs)));
+        }
+    }
+
+    if let Some(rem) = remaining_pct {
+        if !(0.0..=100.0).contains(&rem) {
+            return Err(format!(
+                "remaining percentage must be between 0 and 100 (got {rem})"
+            ));
+        }
+        let used_frac = (100.0 - rem) / 100.0;
+        let summary = scan_antigravity_transcripts_window_since(
+            data_dir,
+            cfg.agy_window_hours,
+            pinned_start,
+        );
+        let active_tokens = if summary.window_active_tokens > 0 {
+            summary.window_active_tokens
+        } else {
+            summary.today_active_tokens
+        };
+
+        if used_frac <= 0.005 {
+            notes.push(
+                "remaining >= 99.5% (no usage yet to infer ceiling; kept current quota)".to_string(),
+            );
+        } else if active_tokens == 0 {
+            notes.push(
+                "no local PLANNER_RESPONSE tokens observed yet in this window; kept current quota"
+                    .to_string(),
+            );
+        } else {
+            let estimated = ((active_tokens as f64) / used_frac).round() as usize;
+            let clamped = estimated.max(10_000);
+            cfg.daily_quota_tokens = clamped;
+            cfg.agy_quota_calibrated = true;
+            notes.push(format!(
+                "calibrated ceiling to {clamped} tokens ({active_tokens} used = {:.1}%)",
+                used_frac * 100.0
+            ));
+        }
+    }
+
+    if notes.is_empty() {
+        return Err("Provide --remaining, --resets-in, or --preset.".to_string());
+    }
+
+    Ok(notes.join("; "))
 }
