@@ -472,7 +472,7 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
                     _ => None,
                 };
                 if let Some(p) = profile {
-                    cfg.profile = p;
+                    cfg.apply_profile(p);
                     modified = true;
                 }
             }
