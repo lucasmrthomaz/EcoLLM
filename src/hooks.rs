@@ -307,27 +307,9 @@ pub(crate) fn handle_pre_invocation_payload(
     let budget = cfg.context_budget_tokens.max(1);
     let ctx_pct = (context_tokens as f64 / budget as f64) * 100.0;
 
-    // Quota fuel indicator (local estimate, 0 model tokens)
-    let daily_quota = cfg.daily_quota_tokens.max(1);
-    let used_tokens = stats
-        .today_compressed_tokens
-        .max(metrics::scan_antigravity_transcripts_today().1);
-    let used_pct = (used_tokens as f64 / daily_quota as f64) * 100.0;
-    let remaining_pct = (100.0 - used_pct).max(0.0);
-    let fuel_emoji = if remaining_pct > 45.0 {
-        "🟢"
-    } else if remaining_pct >= 20.0 {
-        "🟡"
-    } else {
-        "🔴"
-    };
-    let fuel_msg = format!(
-        "EcoLLM Quota {} {:.0}% restante (~{}k/{}k usados hoje)",
-        fuel_emoji,
-        remaining_pct,
-        used_tokens / 1000,
-        daily_quota / 1000
-    );
+    // Quota indicator aligned with `ecollm gauge --json` (5h rolling window + mode)
+    let snapshot = metrics::build_gauge_snapshot_readonly(cfg, &stats, None, data_dir);
+    let fuel_msg = format_quota_fuel_msg(&snapshot);
 
     let state_path = resolve_state_path(&input.artifact_directory_path, data_dir);
     let mut all_states = load_all_states(&state_path);
@@ -403,6 +385,35 @@ pub(crate) fn handle_pre_invocation_payload(
     });
 
     result.to_string()
+}
+
+fn format_quota_fuel_msg(snapshot: &metrics::GaugeSnapshot) -> String {
+    if snapshot.agy_mode == "tokens_reais" || snapshot.daily_quota_tokens == 0 {
+        return format!(
+            "EcoLLM Tokens 📊 ~{}k usados ({}h)",
+            snapshot.today_antigravity_used_tokens / 1000,
+            snapshot.agy_window_hours
+        );
+    }
+    let fuel_emoji = match snapshot.zone.as_str() {
+        "green" => "🟢",
+        "amber" => "🟡",
+        _ => "🔴",
+    };
+    let reset_suffix = snapshot
+        .agy_resets_in
+        .as_deref()
+        .map(|r| format!(", reset em {}", r))
+        .unwrap_or_default();
+    format!(
+        "EcoLLM Quota {} {:.0}% restante (~{}k/{}k usados na janela {}h{})",
+        fuel_emoji,
+        snapshot.remaining_percent,
+        snapshot.today_antigravity_used_tokens / 1000,
+        snapshot.daily_quota_tokens / 1000,
+        snapshot.agy_window_hours,
+        reset_suffix
+    )
 }
 
 #[cfg(test)]
@@ -483,5 +494,43 @@ mod tests {
         assert!(r_agg.overwrite.is_some());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn quota_fuel_msg_matches_gauge_modes() {
+        let mut cfg = Config::default();
+        let mut summary = metrics::StatsSummary::default();
+        summary.today_compressed_tokens = 4_675_000;
+
+        // tokens_reais mode (daily_quota_tokens == 0)
+        cfg.daily_quota_tokens = 0;
+        cfg.agy_quota_calibrated = false;
+        let snap_real = metrics::build_gauge_snapshot_with_sources(&cfg, &summary, 1, 4_675_000);
+        let msg_real = format_quota_fuel_msg(&snap_real);
+        assert_eq!(msg_real, "EcoLLM Tokens 📊 ~4675k usados (5h)");
+
+        // calibrated green zone
+        cfg.daily_quota_tokens = 9_568_745;
+        cfg.agy_quota_calibrated = true;
+        let mut snap_green =
+            metrics::build_gauge_snapshot_with_sources(&cfg, &summary, 1, 4_675_000);
+        snap_green.agy_resets_in = Some("3h 1m".to_string());
+        let msg_green = format_quota_fuel_msg(&snap_green);
+        assert_eq!(
+            msg_green,
+            "EcoLLM Quota 🟢 51% restante (~4675k/9568k usados na janela 5h, reset em 3h 1m)"
+        );
+
+        // calibrated amber zone
+        let mut snap_amber = snap_green.clone();
+        snap_amber.zone = "amber".to_string();
+        snap_amber.remaining_percent = 30.0;
+        assert!(format_quota_fuel_msg(&snap_amber).starts_with("EcoLLM Quota 🟡 30% restante"));
+
+        // calibrated red zone
+        let mut snap_red = snap_green;
+        snap_red.zone = "red".to_string();
+        snap_red.remaining_percent = 10.0;
+        assert!(format_quota_fuel_msg(&snap_red).starts_with("EcoLLM Quota 🔴 10% restante"));
     }
 }
