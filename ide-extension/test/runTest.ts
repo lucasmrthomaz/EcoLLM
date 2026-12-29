@@ -45,7 +45,6 @@ async function main(): Promise<void> {
       extensionTestsEnv: {
         ECOLLM_DATA_DIR: dataDir,
         ECOLLM_AGY_BRAIN_DIR: brainDir,
-        ECOLLM_OPENCODE_BIN: "missing",
         ECOLLM_TEST_BIN: ecollmBin,
       },
     });

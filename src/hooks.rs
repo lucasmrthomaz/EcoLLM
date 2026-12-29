@@ -1,6 +1,5 @@
 use crate::config::{load_config, resolve_data_dir, Config, Profile};
 use crate::metrics;
-use crate::opencode;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,8 +14,6 @@ use std::path::{Path, PathBuf};
 struct PreToolInput {
     #[serde(default)]
     conversation_id: String,
-    #[serde(default)]
-    artifact_directory_path: String,
     tool_call: Option<ToolCall>,
 }
 
@@ -58,10 +55,6 @@ struct ConvNoticeState {
     last_notified_saved_tokens: usize,
     warned_60: bool,
     warned_80: bool,
-    opencode_announced: bool,
-    was_in_cooldown: bool,
-    last_notified_opencode_runs: usize,
-    turn_direct_edits: usize,
 }
 
 fn resolve_state_path(artifact_directory_path: &str, data_dir: &Path) -> PathBuf {
@@ -90,53 +83,6 @@ fn save_all_states(state_path: &Path, all_states: &HashMap<String, ConvNoticeSta
     }
 }
 
-fn is_exempt_edit_path(path_str: &str) -> bool {
-    let norm = path_str.replace('\\', "/").to_ascii_lowercase();
-    norm.contains("/.gemini/antigravity/brain/")
-        || norm.contains("/.gemini/config/")
-        || norm.ends_with("/.gemini/config")
-}
-
-pub(crate) fn estimate_direct_edit_lines(tool_name: &str, args: &Value) -> Option<usize> {
-    if tool_name == "write_file" {
-        return args
-            .get("Content")
-            .and_then(|v| v.as_str())
-            .map(|s| s.lines().count().max(1));
-    }
-    if tool_name == "edit_file" {
-        if let Some(edits) = args.get("Edits").and_then(|v| v.as_array()) {
-            let mut total = 0usize;
-            for item in edits {
-                let t = item
-                    .get("Target")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.lines().count())
-                    .unwrap_or(0);
-                let r = item
-                    .get("Replacement")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.lines().count())
-                    .unwrap_or(0);
-                total += t.max(r).max(1);
-            }
-            return Some(total);
-        }
-        let target_lines = args
-            .get("Target")
-            .and_then(|v| v.as_str())
-            .map(|s| s.lines().count());
-        let repl_lines = args
-            .get("Replacement")
-            .and_then(|v| v.as_str())
-            .map(|s| s.lines().count());
-        if target_lines.is_some() || repl_lines.is_some() {
-            return Some(target_lines.unwrap_or(0).max(repl_lines.unwrap_or(0)).max(1));
-        }
-    }
-    None
-}
-
 pub fn run_pre_tool() -> i32 {
     let mut stdin_buf = String::new();
     if io::stdin().read_to_string(&mut stdin_buf).is_err() {
@@ -160,7 +106,7 @@ pub(crate) fn handle_pre_tool_payload(
     stdin_json: &str,
     cfg: &Config,
     exe_path: &Path,
-    data_dir: &Path,
+    _data_dir: &Path,
 ) -> PreToolOutput {
     let allow_only = PreToolOutput {
         decision: "allow",
@@ -175,71 +121,8 @@ pub(crate) fn handle_pre_tool_payload(
         return allow_only;
     };
 
-    // Passthrough profile disables both terminal compression and forced OpenCode delegation.
+    // Passthrough profile disables terminal compression.
     if cfg.profile == Profile::Passthrough {
-        return allow_only;
-    }
-
-    if tool_call.name == "write_file" || tool_call.name == "edit_file" {
-        if cfg.opencode.enabled
-            && cfg.opencode.enforce_delegation
-            && opencode::has_opencode_binary(cfg)
-        {
-            // Auto-fallback when OpenCode is in active 429/quota cooldown
-            if opencode::quota_guard::active_cooldown(data_dir).is_some() {
-                return allow_only;
-            }
-            let target_path = tool_call
-                .args
-                .get("Path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if !is_exempt_edit_path(target_path) {
-                // Aggressive profile enforces strict delegation (0 trivial lines allowed).
-                let effective_max_lines = if cfg.profile == Profile::Aggressive {
-                    0
-                } else {
-                    cfg.opencode.direct_edit_max_lines
-                };
-                if effective_max_lines > 0 {
-                    if let Some(lines) =
-                        estimate_direct_edit_lines(&tool_call.name, &tool_call.args)
-                    {
-                        if lines <= effective_max_lines {
-                            return allow_only;
-                        }
-                    }
-                }
-                let state_path = resolve_state_path(&input.artifact_directory_path, data_dir);
-                let mut all_states = load_all_states(&state_path);
-                let conv_key = if input.conversation_id.is_empty() {
-                    "default".to_string()
-                } else {
-                    input.conversation_id.clone()
-                };
-                let mut state = all_states.remove(&conv_key).unwrap_or_default();
-                state.turn_direct_edits += 1;
-                let count = state.turn_direct_edits;
-                all_states.insert(conv_key, state);
-                save_all_states(&state_path, &all_states);
-
-                let effective_edit_limit = if cfg.profile == Profile::Aggressive {
-                    0
-                } else {
-                    cfg.opencode.direct_edit_limit
-                };
-                if count > effective_edit_limit {
-                    return PreToolOutput {
-                        decision: "deny",
-                        reason: Some(format!(
-                            "EcoLLM OpenCode Overlay (profile={}): direct edit limit ({}/turn, max_lines={}) reached. Delegate edits via call_mcp_tool(ServerName='ecollm_ecollm-opencode', ToolName='opencode_run') to save Antigravity tokens (or switch to 'ecollm mode passthrough' / 'ecollm opencode off').",
-                            cfg.profile, effective_edit_limit, effective_max_lines
-                        )),
-                        overwrite: None,
-                    };
-                }
-            }
-        }
         return allow_only;
     }
 
@@ -411,10 +294,6 @@ pub(crate) fn handle_pre_invocation_payload(
         Some(input.conversation_id.as_str())
     };
     let stats = metrics::compute_stats(&entries, conv_filter);
-    let opencode_runs = entries
-        .iter()
-        .filter(|e| e.category == "opencode")
-        .count();
 
     // Estimate transcript context size from file size (~4 bytes/token)
     let context_tokens = if !input.transcript_path.is_empty() {
@@ -460,53 +339,9 @@ pub(crate) fn handle_pre_invocation_payload(
     };
     let mut state = all_states.remove(&conv_key).unwrap_or_default();
 
-    // Reset per-turn direct edit counter at the start of every turn
-    let had_edits = state.turn_direct_edits > 0;
-    state.turn_direct_edits = 0;
-
     let mut user_parts: Vec<String> = Vec::new();
     let mut model_msgs: Vec<String> = Vec::new();
     user_parts.push(fuel_msg);
-
-    if cfg.profile != Profile::Passthrough && cfg.opencode.enabled && opencode::has_opencode_binary(cfg) {
-        if let Some((_cd, rem_secs)) = opencode::quota_guard::active_cooldown(data_dir) {
-            state.was_in_cooldown = true;
-            let rem_label = metrics::format_duration_hm(rem_secs);
-            user_parts.push(format!(
-                "EcoLLM OpenCode: cooldown 429 ({rem_label} restante) · fallback direto Antigravity ativo"
-            ));
-            model_msgs.push(format!(
-                "OpenCode is in quota cooldown ({rem_label} remaining): Antigravity direct edits are automatically permitted until cooldown expires."
-            ));
-        } else if !state.opencode_announced || state.was_in_cooldown {
-            let recovered = state.was_in_cooldown;
-            state.opencode_announced = true;
-            state.was_in_cooldown = false;
-            let prefix = if recovered {
-                "OpenCode cooldown expired — OpenCode-First is ACTIVE again"
-            } else {
-                "OpenCode-First is ACTIVE"
-            };
-            user_parts.push(format!(
-                "EcoLLM OpenCode Overlay: ON (profile={}) · delegating execution to OpenCode",
-                cfg.profile
-            ));
-            model_msgs.push(format!(
-                "{prefix} (profile={}): always use call_mcp_tool(ServerName='ecollm_ecollm-opencode', ToolName='opencode_run') primarily for exploration, implementation, edits, refactoring, tests, and debugging until OpenCode's tokens/quota are exhausted.",
-                cfg.profile
-            ));
-        } else if opencode_runs > state.last_notified_opencode_runs {
-            state.last_notified_opencode_runs = opencode_runs;
-            let oc_saved = stats
-                .by_category
-                .get("opencode")
-                .map(|c| c.saved_tokens)
-                .unwrap_or(0);
-            user_parts.push(format!(
-                "EcoLLM OpenCode: {opencode_runs} task(s) delegated · ~{oc_saved} tokens saved"
-            ));
-        }
-    }
 
     if ctx_pct >= 80.0 && !state.warned_80 {
         state.warned_80 = true;
@@ -544,10 +379,6 @@ pub(crate) fn handle_pre_invocation_payload(
     }
 
     if user_parts.is_empty() && model_msgs.is_empty() {
-        if had_edits {
-            all_states.insert(conv_key, state);
-            save_all_states(&state_path, &all_states);
-        }
         return "{}".to_string();
     }
 
@@ -619,58 +450,6 @@ mod tests {
     }
 
     #[test]
-    fn pre_tool_denies_third_direct_edit_when_opencode_enforced() {
-        let tmp = env::temp_dir().join(format!("ecollm_hook_guard_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let fake_bin = tmp.join("fake_opencode.exe");
-        fs::create_dir_all(&tmp).unwrap();
-        fs::write(&fake_bin, "").unwrap();
-
-        let mut cfg = Config::default();
-        cfg.opencode.enabled = true;
-        cfg.opencode.enforce_delegation = true;
-        cfg.opencode.direct_edit_limit = 2;
-        cfg.opencode.binary_path = Some(fake_bin.to_string_lossy().to_string());
-
-        let edit_payload = r#"{
-            "conversationId": "c-guard",
-            "toolCall": {
-                "name": "edit_file",
-                "args": { "Path": "d:/Projetos/EcoLLM/src/main.rs" }
-            }
-        }"#;
-
-        let r1 = handle_pre_tool_payload(edit_payload, &cfg, Path::new("ecollm"), &tmp);
-        let r2 = handle_pre_tool_payload(edit_payload, &cfg, Path::new("ecollm"), &tmp);
-        let r3 = handle_pre_tool_payload(edit_payload, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r1.decision, "allow");
-        assert_eq!(r2.decision, "allow");
-        assert_eq!(r3.decision, "deny");
-        assert!(r3.reason.unwrap().contains("opencode_run"));
-
-        // Artifact/config paths are never blocked
-        let artifact_payload = r#"{
-            "conversationId": "c-guard",
-            "toolCall": {
-                "name": "write_file",
-                "args": { "Path": "C:/Users/example/.gemini/antigravity/brain/123/plan.md" }
-            }
-        }"#;
-        let r_art = handle_pre_tool_payload(artifact_payload, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r_art.decision, "allow");
-
-        // PreInvocation resets turn_direct_edits on invocationNum == 0
-        let pre_inv = r#"{"invocationNum": 0, "conversationId": "c-guard"}"#;
-        let inv_out = handle_pre_invocation_payload(pre_inv, &tmp, &cfg);
-        assert!(inv_out.contains("OpenCode Overlay"));
-
-        let r_after_reset = handle_pre_tool_payload(edit_payload, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r_after_reset.decision, "allow");
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
     fn pre_invocation_skips_nonzero_invocation_num() {
         let tmp = env::temp_dir().join(format!("ecollm_hook_test_{}", std::process::id()));
         let cfg = Config::default();
@@ -679,136 +458,11 @@ mod tests {
     }
 
     #[test]
-    fn pre_tool_denies_first_direct_edit_when_limit_is_zero() {
-        let tmp = env::temp_dir().join(format!("ecollm_hook_limit0_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let fake_bin = tmp.join("fake_opencode.exe");
-        fs::create_dir_all(&tmp).unwrap();
-        fs::write(&fake_bin, "").unwrap();
-
-        let mut cfg = Config::default();
-        cfg.opencode.enabled = true;
-        cfg.opencode.enforce_delegation = true;
-        cfg.opencode.direct_edit_limit = 0;
-        cfg.opencode.binary_path = Some(fake_bin.to_string_lossy().to_string());
-
-        let edit_payload = r#"{
-            "conversationId": "c-limit0",
-            "toolCall": {
-                "name": "edit_file",
-                "args": { "Path": "d:/Projetos/EcoLLM/src/main.rs" }
-            }
-        }"#;
-
-        let r1 = handle_pre_tool_payload(edit_payload, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r1.decision, "deny");
-        assert!(r1.reason.unwrap().contains("opencode_run"));
-
-        // Artifact/config paths are still exempt
-        let artifact_payload = r#"{
-            "conversationId": "c-limit0",
-            "toolCall": {
-                "name": "write_file",
-                "args": { "Path": "C:/Users/example/.gemini/antigravity/brain/123/plan.md" }
-            }
-        }"#;
-        let r_art = handle_pre_tool_payload(artifact_payload, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r_art.decision, "allow");
-
-        let config_payload = r#"{
-            "conversationId": "c-limit0",
-            "toolCall": {
-                "name": "write_file",
-                "args": { "Path": "C:/Users/example/.gemini/config/settings.json" }
-            }
-        }"#;
-        let r_cfg = handle_pre_tool_payload(config_payload, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r_cfg.decision, "allow");
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn pre_tool_allows_trivial_edits_and_429_cooldown_fallback() {
-        let tmp = env::temp_dir().join(format!("ecollm_hook_resilience_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let fake_bin = tmp.join("fake_opencode.exe");
-        fs::create_dir_all(&tmp).unwrap();
-        fs::write(&fake_bin, "").unwrap();
-
-        let mut cfg = Config::default();
-        cfg.opencode.enabled = true;
-        cfg.opencode.enforce_delegation = true;
-        cfg.opencode.direct_edit_limit = 0;
-        cfg.opencode.direct_edit_max_lines = 5;
-        cfg.opencode.binary_path = Some(fake_bin.to_string_lossy().to_string());
-
-        // Small 2-line edit should be allowed directly by smart threshold
-        let small_edit = r#"{
-            "conversationId": "c-res",
-            "toolCall": {
-                "name": "edit_file",
-                "args": {
-                    "Path": "d:/Projetos/EcoLLM/src/main.rs",
-                    "Target": "let a = 1;\nlet b = 2;",
-                    "Replacement": "let a = 10;\nlet b = 20;"
-                }
-            }
-        }"#;
-        let r_small = handle_pre_tool_payload(small_edit, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r_small.decision, "allow");
-
-        // Large 10-line write should be denied while OpenCode is healthy
-        let big_write = r#"{
-            "conversationId": "c-res",
-            "toolCall": {
-                "name": "write_file",
-                "args": {
-                    "Path": "d:/Projetos/EcoLLM/src/new.rs",
-                    "Content": "1\n2\n3\n4\n5\n6\n7\n8\n9\n10"
-                }
-            }
-        }"#;
-        let r_big = handle_pre_tool_payload(big_write, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r_big.decision, "deny");
-
-        // Once 429 cooldown is recorded, even big writes are automatically allowed
-        opencode::record_cooldown(&tmp, 120_000, "Free limit reached", None, Some(429)).unwrap();
-        let r_cd = handle_pre_tool_payload(big_write, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r_cd.decision, "allow");
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn profiles_control_both_compression_and_delegation_and_recover_after_429() {
-        let tmp = env::temp_dir().join(format!("ecollm_profiles_real_{}", std::process::id()));
+    fn passthrough_disables_compression_rewrite() {
+        let tmp = env::temp_dir().join(format!("ecollm_hook_pt_mode_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
-        let fake_bin = tmp.join("fake_opencode.exe");
-        fs::write(&fake_bin, "").unwrap();
 
-        let small_edit = r#"{
-            "conversationId": "c-prof",
-            "toolCall": {
-                "name": "edit_file",
-                "args": {
-                    "Path": "d:/Projetos/EcoLLM/src/lib.rs",
-                    "Target": "let x = 1;",
-                    "Replacement": "let x = 2;"
-                }
-            }
-        }"#;
-        let big_write = r#"{
-            "conversationId": "c-prof",
-            "toolCall": {
-                "name": "write_file",
-                "args": {
-                    "Path": "d:/Projetos/EcoLLM/src/big.rs",
-                    "Content": "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18"
-                }
-            }
-        }"#;
         let run_cmd = r#"{
             "conversationId": "c-prof",
             "toolCall": {
@@ -816,49 +470,17 @@ mod tests {
                 "args": { "CommandLine": "git status" }
             }
         }"#;
-        let pre_inv = r#"{"invocationNum": 0, "conversationId": "c-prof"}"#;
 
         let mut cfg = Config::default();
-        cfg.opencode.enabled = true;
-        cfg.opencode.binary_path = Some(fake_bin.to_string_lossy().to_string());
-
-        // 1. Passthrough: no compression rewrite, no delegation deny, no OpenCode-First injection
         cfg.apply_profile(Profile::Passthrough);
-        let r_pt_cmd = handle_pre_tool_payload(run_cmd, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r_pt_cmd.decision, "allow");
-        assert!(r_pt_cmd.overwrite.is_none());
-        let r_pt_big = handle_pre_tool_payload(big_write, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r_pt_big.decision, "allow");
-        let inv_pt = handle_pre_invocation_payload(pre_inv, &tmp, &cfg);
-        assert!(!inv_pt.contains("OpenCode-First is ACTIVE"));
+        let r_pt = handle_pre_tool_payload(run_cmd, &cfg, Path::new("ecollm"), &tmp);
+        assert_eq!(r_pt.decision, "allow");
+        assert!(r_pt.overwrite.is_none());
 
-        // 2. Balanced: rewrites run_command, allows trivial 1-line edit, denies >15-line write
-        cfg.apply_profile(Profile::Balanced);
-        let r_bal_cmd = handle_pre_tool_payload(run_cmd, &cfg, Path::new("ecollm"), &tmp);
-        assert!(r_bal_cmd.overwrite.is_some());
-        let r_bal_small = handle_pre_tool_payload(small_edit, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r_bal_small.decision, "allow");
-        let r_bal_big = handle_pre_tool_payload(big_write, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r_bal_big.decision, "deny");
-        assert!(r_bal_big.reason.unwrap().contains("profile=balanced"));
-
-        // 3. Aggressive: denies even 1-line edit strictly
         cfg.apply_profile(Profile::Aggressive);
-        let r_agg_small = handle_pre_tool_payload(small_edit, &cfg, Path::new("ecollm"), &tmp);
-        assert_eq!(r_agg_small.decision, "deny");
-        assert!(r_agg_small.reason.unwrap().contains("profile=aggressive"));
-
-        // 4. Post-429 recovery in PreInvocation: re-announces OpenCode-First once cooldown expires
-        let inv_initial = handle_pre_invocation_payload(pre_inv, &tmp, &cfg);
-        assert!(inv_initial.contains("OpenCode-First is ACTIVE"));
-
-        opencode::record_cooldown(&tmp, 120_000, "Free limit reached", None, Some(429)).unwrap();
-        let inv_cd = handle_pre_invocation_payload(pre_inv, &tmp, &cfg);
-        assert!(inv_cd.contains("OpenCode is in quota cooldown"));
-
-        opencode::clear_cooldown(&tmp).unwrap();
-        let inv_recovered = handle_pre_invocation_payload(pre_inv, &tmp, &cfg);
-        assert!(inv_recovered.contains("OpenCode cooldown expired — OpenCode-First is ACTIVE again"));
+        let r_agg = handle_pre_tool_payload(run_cmd, &cfg, Path::new("ecollm"), &tmp);
+        assert_eq!(r_agg.decision, "allow");
+        assert!(r_agg.overwrite.is_some());
 
         let _ = fs::remove_dir_all(&tmp);
     }

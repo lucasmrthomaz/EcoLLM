@@ -1,35 +1,9 @@
 use crate::config::{load_config, resolve_data_dir, save_config, Profile};
 use crate::metrics;
-use crate::opencode::{self, DelegateOptions};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 const GAUGE_HTML: &str = include_str!("../ui/dist/gauge.html");
-
-static OC_STATS_CACHE: OnceLock<
-    Mutex<Option<(Instant, opencode::OpenCodeTodayStats, Option<String>)>>,
-> = OnceLock::new();
-
-fn get_cached_opencode_stats(
-    cfg: &crate::config::Config,
-) -> (opencode::OpenCodeTodayStats, Option<String>) {
-    let cache = OC_STATS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((at, stats, warn)) = guard.as_ref() {
-            if at.elapsed() < Duration::from_secs(15) {
-                return (stats.clone(), warn.clone());
-            }
-        }
-    }
-    let (fresh, warn) = crate::opencode::stats::fetch_today_stats_detailed(cfg);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), fresh.clone(), warn.clone()));
-    }
-    (fresh, warn)
-}
 
 pub fn run_mcp_server() -> i32 {
     let stdin = io::stdin();
@@ -89,7 +63,7 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
                 "resources": {}
             },
             "serverInfo": {
-                "name": "ecollm-opencode",
+                "name": "ecollm",
                 "version": env!("CARGO_PKG_VERSION")
             }
         })),
@@ -121,62 +95,6 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
         "tools/list" => Ok(json!({
             "tools": [
                 {
-                    "name": "opencode_status",
-                    "description": "Check whether OpenCode is installed locally, whether its localhost HTTP server is reachable, and view the active overlay configuration.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "dir": { "type": "string", "description": "Optional workspace directory to check saved OpenCode session ID." }
-                        }
-                    }
-                },
-                {
-                    "name": "opencode_run",
-                    "description": "Delegate a coding, exploration, refactoring, test, or debugging task to the local OpenCode agent (using v2 background service or --server, with v1 fallback) and return a compact summary + changed files.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "task": { "type": "string", "description": "Clear instruction for OpenCode to execute." },
-                            "dir": { "type": "string", "description": "Target workspace directory (defaults to current working directory)." },
-                            "complexity": { "type": "string", "enum": ["fast", "default", "deep"], "description": "Optional complexity tier to route to model_fast / model / model_deep." },
-                            "model": { "type": "string", "description": "Optional explicit provider/model#variant override." },
-                            "worktree": { "type": "string", "description": "Optional git worktree name (or 'auto') for isolated execution (OpenCode v2+)." },
-                            "archived": { "type": "boolean", "description": "Create/run session as archived (defaults to config archived=true)." },
-                            "fork": { "type": "boolean", "description": "Fork the session before continuing." },
-                            "files": { "type": "array", "items": { "type": "string" }, "description": "Optional file paths to attach (-f) to the prompt." },
-                            "session_id": { "type": "string", "description": "Optional explicit OpenCode session ID to continue." },
-                            "continue_session": { "type": "boolean", "description": "Continue the last OpenCode session for this workspace (default: true)." },
-                            "new_session": { "type": "boolean", "description": "Force a fresh OpenCode session (default: false)." },
-                            "context": { "type": "string", "description": "Relevant decisions, state, or findings from Antigravity to pass to OpenCode." },
-                            "constraints": { "type": "array", "items": { "type": "string" }, "description": "Hard constraints or invariants OpenCode must respect (persisted in workspace handoff ledger)." },
-                            "expected_outputs": { "type": "array", "items": { "type": "string" }, "description": "Specific deliverables or verification checks expected back." }
-                        },
-                        "required": ["task"]
-                    }
-                },
-                {
-                    "name": "opencode_configure",
-                    "description": "Enable/disable the OpenCode overlay or update its models (default/fast/deep), server URL, binary path, archived default, or auto-approve setting.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "enabled": { "type": "boolean" },
-                            "model": { "type": "string" },
-                            "model_fast": { "type": "string" },
-                            "model_deep": { "type": "string" },
-                            "server_url": { "type": "string" },
-                            "binary_path": { "type": "string" },
-                            "auto_approve": { "type": "boolean" },
-                            "continue_session": { "type": "boolean" },
-                            "archived": { "type": "boolean" },
-                            "enforce_delegation": { "type": "boolean" },
-                            "direct_edit_limit": { "type": "integer" },
-                            "clear_handoff": { "type": "boolean" },
-                            "inject_handoff_context": { "type": "boolean" }
-                        }
-                    }
-                },
-                {
                     "name": "ecollm_gauge",
                     "description": "Show the EcoLLM Quota Gauge (Antigravity quota vs. token savings speedometer). Returns a real-time snapshot.",
                     "inputSchema": { "type": "object", "properties": {} },
@@ -189,13 +107,10 @@ pub(crate) fn handle_jsonrpc_line(line: &str) -> Option<Value> {
                         "type": "object",
                         "properties": {
                             "set_profile": { "type": "string", "enum": ["balanced", "aggressive", "passthrough"] },
-                            "set_opencode_enabled": { "type": "boolean" },
                             "set_daily_quota_tokens": { "type": "integer" },
-                            "set_opencode_daily_quota_tokens": { "type": "integer" },
                             "set_agy_preset": { "type": "string", "enum": ["tokens", "free", "pro", "ultra"] },
                             "calibrate_agy_remaining_pct": { "type": "number" },
                             "calibrate_agy_resets_in": { "type": "string" },
-                            "reset_cooldown": { "type": "boolean" },
                             "reset_windows": { "type": "boolean" }
                         }
                     },
@@ -243,14 +158,10 @@ pub(crate) fn format_gauge_summary(snapshot: &crate::metrics::GaugeSnapshot) -> 
         )
     };
     format!(
-        "EcoLLM Gauge: {}; OpenCode {} tok ativos ({}% offload, {}). Economizado hoje {} (terminal {} + OpenCode {}); autonomia {:.2}x. Perfil: {}.",
+        "EcoLLM Gauge: {}. Economizado hoje {} (terminal {}); autonomia {:.2}x. Perfil: {}.",
         agy_part,
-        snapshot.opencode_stats.total_active_tokens,
-        (snapshot.opencode_offload_percent * 10.0).round() / 10.0,
-        snapshot.opencode_zone,
         snapshot.today_saved_tokens,
         snapshot.today_terminal_saved_tokens,
-        snapshot.today_opencode_saved_tokens,
         snapshot.autonomy_multiplier,
         snapshot.profile
     )
@@ -266,24 +177,7 @@ fn build_gauge_json_with_config(cfg: &crate::config::Config) -> (Value, String) 
     let data_dir = resolve_data_dir();
     let entries = metrics::read_metrics(&data_dir);
     let summary = metrics::compute_stats(&entries, None);
-    let oc = opencode::detect_opencode(cfg);
-    let (installed, version) = match &oc {
-        Some(det) => (true, det.version.clone()),
-        None => (false, None),
-    };
-    let (oc_stats, oc_stats_warn) = if installed {
-        get_cached_opencode_stats(cfg)
-    } else {
-        (opencode::OpenCodeTodayStats::default(), None)
-    };
-    let snapshot = metrics::build_gauge_snapshot_detailed(
-        cfg,
-        &summary,
-        installed,
-        version,
-        &oc_stats,
-        oc_stats_warn.as_deref(),
-    );
+    let snapshot = metrics::build_gauge_snapshot_detailed(cfg, &summary);
     let concise = format_gauge_summary(&snapshot);
     let val = serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}));
     (val, concise)
@@ -300,156 +194,6 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
         .unwrap_or_else(|| json!({}));
 
     match name {
-        "opencode_status" => {
-            let dir = args.get("dir").and_then(|v| v.as_str()).map(Path::new);
-            let status = opencode::get_status(dir);
-            let mut val = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
-            let work_dir = dir
-                .map(Path::to_path_buf)
-                .or_else(|| std::env::current_dir().ok());
-            if let Some(work_dir) = work_dir {
-                let data_dir = resolve_data_dir();
-                let handoff = crate::handoff::load_handoff(&data_dir, &work_dir);
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("handoff_entries".to_string(), json!(handoff.entries.len()));
-                    obj.insert(
-                        "pinned_constraints".to_string(),
-                        json!(handoff.pinned_constraints),
-                    );
-                }
-            }
-            let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
-            Ok(json!({
-                "content": [{ "type": "text", "text": text }]
-            }))
-        }
-        "opencode_run" => {
-            let task = args
-                .get("task")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .ok_or((-32602, "Missing required argument: task".to_string()))?;
-
-            let files = args
-                .get("files")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let opts = DelegateOptions {
-                task,
-                dir: args.get("dir").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                model: args.get("model").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                complexity: args.get("complexity").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                session_id: args.get("session_id").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                continue_session: args.get("continue_session").and_then(|v| v.as_bool()),
-                new_session: args.get("new_session").and_then(|v| v.as_bool()).unwrap_or(false),
-                worktree: args.get("worktree").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                archived: args.get("archived").and_then(|v| v.as_bool()),
-                fork: args.get("fork").and_then(|v| v.as_bool()).unwrap_or(false),
-                files,
-                context: args.get("context").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                constraints: args
-                    .get("constraints")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                    .unwrap_or_default(),
-                expected_outputs: args
-                    .get("expected_outputs")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                    .unwrap_or_default(),
-            };
-
-            match opencode::delegate_task(&opts) {
-                Ok(res) => {
-                    let report = opencode::format_delegate_report(&res);
-                    Ok(json!({
-                        "content": [{ "type": "text", "text": report }],
-                        "isError": !res.ok
-                    }))
-                }
-                Err(err_msg) => Ok(json!({
-                    "content": [{ "type": "text", "text": err_msg }],
-                    "isError": true
-                })),
-            }
-        }
-        "opencode_configure" => {
-            let data_dir = resolve_data_dir();
-            let mut cfg = load_config(&data_dir);
-            if let Some(v) = args.get("enabled").and_then(|v| v.as_bool()) {
-                cfg.opencode.enabled = v;
-            }
-            if let Some(v) = args.get("model").and_then(|v| v.as_str()) {
-                cfg.opencode.model = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
-            }
-            if let Some(v) = args.get("model_fast").and_then(|v| v.as_str()) {
-                cfg.opencode.model_fast = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
-            }
-            if let Some(v) = args.get("model_deep").and_then(|v| v.as_str()) {
-                cfg.opencode.model_deep = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
-            }
-            if let Some(v) = args.get("server_url").and_then(|v| v.as_str()) {
-                cfg.opencode.server_url = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
-            }
-            if let Some(v) = args.get("binary_path").and_then(|v| v.as_str()) {
-                cfg.opencode.binary_path = if v.trim().is_empty() { None } else { Some(v.trim().to_string()) };
-            }
-            if let Some(v) = args.get("auto_approve").and_then(|v| v.as_bool()) {
-                cfg.opencode.auto_approve = v;
-            }
-            if let Some(v) = args.get("continue_session").and_then(|v| v.as_bool()) {
-                cfg.opencode.continue_session = v;
-            }
-            if let Some(v) = args.get("archived").and_then(|v| v.as_bool()) {
-                cfg.opencode.archived = v;
-            }
-            if let Some(v) = args.get("enforce_delegation").and_then(|v| v.as_bool()) {
-                cfg.opencode.enforce_delegation = v;
-            }
-            if let Some(v) = args.get("direct_edit_limit").and_then(|v| v.as_u64()) {
-                cfg.opencode.direct_edit_limit = v as usize;
-            }
-            if let Some(v) = args.get("inject_handoff_context").and_then(|v| v.as_bool()) {
-                cfg.opencode.inject_handoff_context = v;
-            }
-
-            if let Err(e) = save_config(&data_dir, &cfg) {
-                return Ok(json!({
-                    "content": [{ "type": "text", "text": format!("Failed to save config: {e}") }],
-                    "isError": true
-                }));
-            }
-
-            let mut note = String::new();
-            if args.get("clear_handoff").and_then(|v| v.as_bool()) == Some(true) {
-                match std::env::current_dir() {
-                    Ok(work_dir) => match crate::handoff::clear_handoff(&data_dir, &work_dir) {
-                        Ok(removed) => {
-                            note = format!(
-                                "\nHandoff ledger: {}",
-                                if removed { "cleared" } else { "already empty" }
-                            )
-                        }
-                        Err(e) => note = format!("\nFailed to clear handoff ledger: {e}"),
-                    },
-                    Err(e) => {
-                        note = format!("\nFailed to resolve workspace for handoff clear: {e}")
-                    }
-                }
-            }
-
-            let text = serde_json::to_string_pretty(&cfg.opencode).unwrap_or_else(|_| "{}".to_string());
-            Ok(json!({
-                "content": [{ "type": "text", "text": format!("Updated OpenCode config:\n{text}{note}") }]
-            }))
-        }
         "ecollm_gauge" => {
             let data_dir = resolve_data_dir();
             let cfg = load_config(&data_dir);
@@ -475,10 +219,6 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
                     cfg.apply_profile(p);
                     modified = true;
                 }
-            }
-            if let Some(v) = args.get("set_opencode_enabled").and_then(|v| v.as_bool()) {
-                cfg.opencode.enabled = v;
-                modified = true;
             }
             if let Some(v) = args.get("set_daily_quota_tokens").and_then(|v| v.as_u64()) {
                 cfg.daily_quota_tokens = v as usize;
@@ -510,27 +250,6 @@ fn handle_tool_call(params: &Value) -> Result<Value, (i32, String)> {
                     }));
                 }
                 modified = true;
-            }
-            if let Some(v) = args
-                .get("set_opencode_daily_quota_tokens")
-                .and_then(|v| v.as_u64())
-            {
-                cfg.opencode_daily_quota_tokens = v as usize;
-                modified = true;
-            }
-            if let Some(v) = args
-                .get("set_direct_edit_max_lines")
-                .and_then(|v| v.as_u64())
-            {
-                cfg.opencode.direct_edit_max_lines = v as usize;
-                modified = true;
-            }
-            if args
-                .get("reset_cooldown")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                let _ = opencode::clear_cooldown(&data_dir);
             }
             if args
                 .get("reset_windows")
@@ -567,7 +286,7 @@ mod tests {
     fn mcp_initialize_and_tools_list() {
         let init_resp = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
             .expect("initialize returns response");
-        assert_eq!(init_resp["result"]["serverInfo"]["name"], "ecollm-opencode");
+        assert_eq!(init_resp["result"]["serverInfo"]["name"], "ecollm");
         assert!(init_resp["result"]["capabilities"]["tools"].is_object());
         assert!(init_resp["result"]["capabilities"]["resources"].is_object());
 
@@ -577,7 +296,7 @@ mod tests {
         let list_resp = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .expect("tools/list returns response");
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 2);
 
         let gauge = tools.iter().find(|t| t["name"] == "ecollm_gauge").expect("gauge tool");
         assert_eq!(gauge["_meta"]["ui"]["resourceUri"], "ui://ecollm/gauge.html");
@@ -585,12 +304,6 @@ mod tests {
 
         let gauge_data = tools.iter().find(|t| t["name"] == "ecollm_gauge_data").expect("gauge data tool");
         assert_eq!(gauge_data["_meta"]["ui"]["visibility"][0], "app");
-
-        let status_resp = handle_jsonrpc_line(
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"opencode_status","arguments":{}}}"#,
-        )
-        .expect("tools/call returns response");
-        assert!(status_resp["result"]["content"][0]["text"].is_string());
     }
 
     #[test]
@@ -599,11 +312,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         std::env::set_var("ECOLLM_DATA_DIR", &tmp);
-        std::fs::write(
-            tmp.join("config.json"),
-            r#"{"daily_quota_tokens":123456,"opencode":{"enabled":false,"binary_path":"Z:/definitely/missing/opencode"}}"#,
-        )
-        .unwrap();
+        std::fs::write(tmp.join("config.json"), r#"{"daily_quota_tokens":123456}"#).unwrap();
 
         let list = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":10,"method":"resources/list","params":{}}"#)
             .expect("resources/list");
@@ -636,22 +345,18 @@ mod tests {
         assert!(gauge["result"]["content"][0]["text"].as_str().unwrap().contains("EcoLLM Gauge"));
 
         let upd = handle_jsonrpc_line(
-            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"ecollm_gauge_data","arguments":{"set_profile":"aggressive","set_opencode_enabled":true,"set_daily_quota_tokens":654321,"set_opencode_daily_quota_tokens":88888}}}"#,
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"ecollm_gauge_data","arguments":{"set_profile":"aggressive","set_daily_quota_tokens":654321}}}"#,
         )
         .expect("ecollm_gauge_data");
         assert_eq!(upd["result"]["content"][0]["text"], "ok");
         let snap2 = &upd["result"]["structuredContent"];
         assert_eq!(snap2["daily_quota_tokens"], 654321);
-        assert_eq!(snap2["opencode_daily_quota_tokens"], 88888);
         assert_eq!(snap2["profile"], "aggressive");
-        assert_eq!(snap2["opencode_enabled"], true);
 
         // confirm persisted
         let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(tmp.join("config.json")).unwrap()).unwrap();
         assert_eq!(saved["daily_quota_tokens"], 654321);
-        assert_eq!(saved["opencode_daily_quota_tokens"], 88888);
         assert_eq!(saved["profile"], "aggressive");
-        assert_eq!(saved["opencode"]["enabled"], true);
 
         std::env::remove_var("ECOLLM_DATA_DIR");
         let _ = std::fs::remove_dir_all(&tmp);

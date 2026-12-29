@@ -146,11 +146,14 @@ fn classify_segment(seg: &str) -> Category {
 
     if s.starts_with("cargo build")
         || s.starts_with("cargo check")
+        || s.starts_with("cargo doc")
         || s.starts_with("npm install")
         || s.starts_with("npm ci")
         || s.starts_with("npm run build")
+        || s.starts_with("npm audit")
         || s.starts_with("pnpm install")
         || s.starts_with("pnpm build")
+        || s.starts_with("pnpm audit")
         || s.starts_with("yarn install")
         || s.starts_with("yarn build")
         || s.starts_with("bun install")
@@ -161,6 +164,10 @@ fn classify_segment(seg: &str) -> Category {
         || s.starts_with("npx tsc")
         || s.starts_with("go build")
         || s.starts_with("dotnet build")
+        || s.starts_with("mvn ")
+        || s.starts_with("gradle ")
+        || s.starts_with("./gradlew ")
+        || s.starts_with("gradlew ")
     {
         return Category::BuildPkg;
     }
@@ -186,6 +193,7 @@ fn classify_segment(seg: &str) -> Category {
         || s.starts_with("rg ")
         || s.starts_with("grep ")
         || s.starts_with("select-string")
+        || s.starts_with("sls ")
         || s.starts_with("find ")
     {
         return Category::FsSearch;

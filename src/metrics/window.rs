@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct QuotaWindows {
     pub agy_window_start: Option<String>,
-    pub oc_window_start: Option<String>,
     /// True when `agy_window_start` was explicitly calibrated from the IDE's
     /// "View Usage" reset timer and must not be snapped earlier by local logs.
     #[serde(default)]
@@ -91,47 +90,25 @@ fn update_window(
     window_remaining_secs(start_field, hours, now)
 }
 
-/// Starts (or resets) 5-hour-style rolling windows when usage is present and
-/// returns the remaining seconds for Antigravity and OpenCode respectively.
+/// Starts (or resets) a 5-hour-style rolling window when usage is present and
+/// returns the remaining seconds for Antigravity.
 #[allow(dead_code)]
 pub fn update_and_get_window_resets(
     data_dir: &Path,
     agy_used: usize,
-    oc_used: usize,
     agy_hours: u64,
-    oc_hours: u64,
-) -> (Option<u64>, Option<u64>) {
-    let (agy, oc, _, _) = update_and_get_window_resets_detailed(
-        data_dir,
-        agy_used,
-        oc_used,
-        agy_hours,
-        oc_hours,
-        None,
-        None,
-    );
-    (agy, oc)
+) -> Option<u64> {
+    let (agy, _) = update_and_get_window_resets_detailed(data_dir, agy_used, agy_hours, None);
+    agy
 }
 
 pub fn update_and_get_window_resets_detailed(
     data_dir: &Path,
     agy_used: usize,
-    oc_used: usize,
     agy_hours: u64,
-    oc_hours: u64,
     agy_first_event: Option<DateTime<Utc>>,
-    oc_first_event: Option<DateTime<Utc>>,
-) -> (Option<u64>, Option<u64>, Option<String>, Option<String>) {
-    compute_window_resets_internal(
-        data_dir,
-        agy_used,
-        oc_used,
-        agy_hours,
-        oc_hours,
-        agy_first_event,
-        oc_first_event,
-        true,
-    )
+) -> (Option<u64>, Option<String>) {
+    compute_window_resets_internal(data_dir, agy_used, agy_hours, agy_first_event, true)
 }
 
 /// Strictly read-only variant of `update_and_get_window_resets_detailed`.
@@ -139,34 +116,19 @@ pub fn update_and_get_window_resets_detailed(
 pub fn compute_window_resets_readonly(
     data_dir: &Path,
     agy_used: usize,
-    oc_used: usize,
     agy_hours: u64,
-    oc_hours: u64,
     agy_first_event: Option<DateTime<Utc>>,
-    oc_first_event: Option<DateTime<Utc>>,
-) -> (Option<u64>, Option<u64>, Option<String>, Option<String>) {
-    compute_window_resets_internal(
-        data_dir,
-        agy_used,
-        oc_used,
-        agy_hours,
-        oc_hours,
-        agy_first_event,
-        oc_first_event,
-        false,
-    )
+) -> (Option<u64>, Option<String>) {
+    compute_window_resets_internal(data_dir, agy_used, agy_hours, agy_first_event, false)
 }
 
 fn compute_window_resets_internal(
     data_dir: &Path,
     agy_used: usize,
-    oc_used: usize,
     agy_hours: u64,
-    oc_hours: u64,
     agy_first_event: Option<DateTime<Utc>>,
-    oc_first_event: Option<DateTime<Utc>>,
     persist: bool,
-) -> (Option<u64>, Option<u64>, Option<String>, Option<String>) {
+) -> (Option<u64>, Option<String>) {
     let mut windows = load_quota_windows(data_dir);
     let now = Utc::now();
     let mut dirty = false;
@@ -180,27 +142,12 @@ fn compute_window_resets_internal(
         agy_first_event,
         &mut dirty,
     );
-    let mut oc_pinned = false;
-    let oc_resets = update_window(
-        &mut windows.oc_window_start,
-        &mut oc_pinned,
-        oc_used,
-        oc_hours,
-        now,
-        oc_first_event,
-        &mut dirty,
-    );
 
     if persist && dirty {
         let _ = save_quota_windows(data_dir, &windows);
     }
 
-    (
-        agy_resets,
-        oc_resets,
-        windows.agy_window_start,
-        windows.oc_window_start,
-    )
+    (agy_resets, windows.agy_window_start)
 }
 
 /// Formats seconds as a compact duration such as `"4h 12m"` or `"45m"`.

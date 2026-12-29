@@ -80,3 +80,29 @@ fn golden_benchmark_lint_saves_boilerplate_and_preserves_all_errors() {
     assert!(res.output.contains("src/app.rs:25:14"));
     assert!(res.output.contains("warning: unused variable"));
 }
+
+#[test]
+fn aggressive_profile_tighter_than_balanced_and_preserves_errors() {
+    assert_eq!(classify_command("sls foo src/"), Category::FsSearch);
+    assert_eq!(classify_command("cargo doc --no-deps"), Category::BuildPkg);
+    assert_eq!(classify_command("mvn package"), Category::BuildPkg);
+
+    let mut build_ok = String::new();
+    for i in 0..30 {
+        build_ok.push_str(&format!("Checking crate-{i} v0.1.0\n"));
+        build_ok.push_str(&format!("Compiling crate-{i} v0.1.0\n"));
+    }
+    build_ok.push_str("Finished `dev` profile in 3.2s\n");
+
+    let bal = apply_filters("cargo check", &build_ok, 0, Profile::Balanced);
+    let agg = apply_filters("cargo check", &build_ok, 0, Profile::Aggressive);
+    assert!(agg.output.len() < bal.output.len());
+    assert!(agg.output.contains("Finished `dev` profile"));
+
+    let mut build_err = String::from("Checking app v0.1.0\n");
+    build_err.push_str("error[E0425]: cannot find value `missing` in this scope\n");
+    build_err.push_str("  --> src/main.rs:10:5\n");
+    let agg_err = apply_filters("cargo check", &build_err, 1, Profile::Aggressive);
+    assert!(agg_err.output.contains("error[E0425]"));
+    assert!(agg_err.output.contains("src/main.rs:10:5"));
+}

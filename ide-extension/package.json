@@ -1,9 +1,9 @@
 {
   "name": "ecollm-statusbar",
   "displayName": "EcoLLM Status Bar",
-  "description": "EcoLLM Gauge in the VS Code / Antigravity status bar: Antigravity vs OpenCode token usage, savings, and quick actions.",
+  "description": "EcoLLM Gauge in the VS Code / Antigravity status bar: Antigravity token usage, savings, and quick actions.",
   "publisher": "ecollm",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "repository": {
     "type": "git",

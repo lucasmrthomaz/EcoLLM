@@ -3,7 +3,6 @@ use crate::config::{config_path, load_config, resolve_data_dir, Config};
 use crate::hooks;
 use crate::metrics;
 use crate::metrics::transcript::antigravity_brain_dir;
-use crate::opencode;
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value;
@@ -43,7 +42,6 @@ pub struct DoctorContext {
     pub brain_dir: Option<PathBuf>,
     pub plugin_dir: Option<PathBuf>,
     pub ide_extensions_dir: Option<PathBuf>,
-    pub opencode_bin_override: Option<String>,
 }
 
 impl DoctorContext {
@@ -53,7 +51,6 @@ impl DoctorContext {
             brain_dir: antigravity_brain_dir(),
             plugin_dir: resolve_global_plugin_dir(),
             ide_extensions_dir: resolve_ide_extensions_dir(),
-            opencode_bin_override: env::var("ECOLLM_OPENCODE_BIN").ok(),
         }
     }
 }
@@ -80,16 +77,6 @@ pub fn run_doctor() -> i32 {
     if let Ok(recent) = cache::list_recent(&data_dir, 5) {
         println!("Cached outputs: {} recent entries", recent.len());
     }
-
-    let oc_status = opencode::get_status(None);
-    println!(
-        "OpenCode      : installed={} (version={}, path={}), overlay_enabled={}, service_running={}",
-        oc_status.installed,
-        oc_status.version.as_deref().unwrap_or("n/a"),
-        oc_status.binary_path.as_deref().unwrap_or("none"),
-        oc_status.enabled,
-        oc_status.service_running
-    );
 
     // Check global plugin installation dynamically without hardcoded user paths
     if let Some(plugin_dir) = resolve_global_plugin_dir() {
@@ -202,12 +189,6 @@ fn check_config_data_dir(ctx: &DoctorContext) -> (DoctorCheck, Config) {
             Config::default()
         }
     };
-
-    match validate_json_file::<opencode::CooldownState>(&opencode::cooldown_path(&ctx.data_dir)) {
-        Ok(Some(_)) => present_files.push("opencode_cooldown.json"),
-        Ok(None) => {}
-        Err(e) => errors.push(e),
-    }
 
     match validate_json_file::<metrics::QuotaWindows>(&metrics::quota_windows_path(&ctx.data_dir)) {
         Ok(Some(_)) => present_files.push("quota_windows.json"),
@@ -338,126 +319,6 @@ fn check_agy_transcripts(ctx: &DoctorContext, cfg: &Config) -> DoctorCheck {
     }
 }
 
-fn check_opencode_stats_and_health(
-    ctx: &DoctorContext,
-    cfg: &Config,
-) -> (
-    DoctorCheck,
-    bool,
-    Option<String>,
-    opencode::OpenCodeTodayStats,
-    Option<String>,
-) {
-    let detected =
-        opencode::client::detect_opencode_with_override(cfg, ctx.opencode_bin_override.as_deref());
-    let (installed, version, bin_path) = match &detected {
-        Some(d) => (
-            true,
-            d.version.clone(),
-            Some(d.path.to_string_lossy().to_string()),
-        ),
-        None => (false, None, None),
-    };
-
-    let health = opencode::get_health_snapshot(&ctx.data_dir, cfg.opencode.enabled, installed);
-    let (stats, stats_warn) = if installed {
-        opencode::stats::fetch_today_stats_detailed_with_override(
-            cfg,
-            ctx.opencode_bin_override.as_deref(),
-        )
-    } else {
-        (
-            opencode::OpenCodeTodayStats::default(),
-            if cfg.opencode.enabled {
-                Some("OpenCode binary not found".to_string())
-            } else {
-                None
-            },
-        )
-    };
-
-    let warn_is_429 = stats_warn.as_deref().is_some_and(|w| {
-        let lower = w.to_ascii_lowercase();
-        lower.contains("429")
-            || lower.contains("rate limit")
-            || lower.contains("free usage limit")
-    });
-
-    let (status, message) = if health.in_cooldown {
-        let rem = health
-            .cooldown_remaining_label
-            .as_deref()
-            .unwrap_or("active");
-        let reason = health
-            .cooldown_reason
-            .as_deref()
-            .unwrap_or("429 rate limit");
-        (
-            DoctorCheckStatus::Warn,
-            format!(
-                "OpenCode active 429 cooldown ({rem}): {reason} (stats_available={})",
-                stats.available
-            ),
-        )
-    } else if !cfg.opencode.enabled {
-        (
-            DoctorCheckStatus::Warn,
-            "OpenCode overlay disabled in config.json".to_string(),
-        )
-    } else if !installed {
-        (
-            DoctorCheckStatus::Fail,
-            "OpenCode enabled in config.json, but binary not found".to_string(),
-        )
-    } else if !stats.available {
-        if warn_is_429 {
-            (
-                DoctorCheckStatus::Warn,
-                stats_warn
-                    .clone()
-                    .unwrap_or_else(|| "OpenCode rate limited (429)".to_string()),
-            )
-        } else {
-            (
-                DoctorCheckStatus::Fail,
-                stats_warn
-                    .clone()
-                    .unwrap_or_else(|| "opencode stats --json returned invalid output".to_string()),
-            )
-        }
-    } else {
-        (
-            DoctorCheckStatus::Pass,
-            format!(
-                "version={}, sessions={}, active_tokens={}, models={}, cost=${:.4}",
-                version.as_deref().unwrap_or("unknown"),
-                stats.sessions,
-                stats.total_active_tokens,
-                stats.models.len(),
-                stats.cost
-            ),
-        )
-    };
-
-    let check = DoctorCheck {
-        name: "opencode_stats_and_health".to_string(),
-        status,
-        message,
-        details: Some(serde_json::json!({
-            "installed": installed,
-            "enabled": cfg.opencode.enabled,
-            "version": version,
-            "binary_path": bin_path,
-            "health": health,
-            "stats_available": stats.available,
-            "stats_tokens": stats.total_active_tokens,
-            "stats_warning": stats_warn,
-        })),
-    };
-
-    (check, installed, version, stats, stats_warn)
-}
-
 fn find_installed_ide_extension(dir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
@@ -560,23 +421,12 @@ fn check_plugin_and_vsix(ctx: &DoctorContext) -> DoctorCheck {
     }
 }
 
-fn check_gauge_json_roundtrip(
-    ctx: &DoctorContext,
-    cfg: &Config,
-    oc_installed: bool,
-    oc_version: Option<String>,
-    oc_stats: &opencode::OpenCodeTodayStats,
-    oc_stats_warn: Option<&str>,
-) -> DoctorCheck {
+fn check_gauge_json_roundtrip(ctx: &DoctorContext, cfg: &Config) -> DoctorCheck {
     let entries = metrics::read_metrics(&ctx.data_dir);
     let summary = metrics::compute_stats(&entries, None);
     let snapshot = metrics::build_gauge_snapshot_readonly(
         cfg,
         &summary,
-        oc_installed,
-        oc_version,
-        oc_stats,
-        oc_stats_warn,
         ctx.brain_dir.as_deref(),
         &ctx.data_dir,
     );
@@ -590,8 +440,6 @@ fn check_gauge_json_roundtrip(
                 "zone",
                 "warnings",
                 "errors",
-                "opencode_health",
-                "opencode_stats",
                 "window",
             ];
             let missing_keys: Vec<&str> = required_keys
@@ -664,27 +512,11 @@ fn check_hook_self_test(ctx: &DoctorContext) -> DoctorCheck {
 pub fn run_doctor_e2e_with_context(ctx: &DoctorContext) -> DoctorE2eReport {
     let (cfg_check, cfg) = check_config_data_dir(ctx);
     let agy_check = check_agy_transcripts(ctx, &cfg);
-    let (oc_check, oc_installed, oc_version, oc_stats, oc_stats_warn) =
-        check_opencode_stats_and_health(ctx, &cfg);
     let plugin_check = check_plugin_and_vsix(ctx);
-    let gauge_check = check_gauge_json_roundtrip(
-        ctx,
-        &cfg,
-        oc_installed,
-        oc_version,
-        &oc_stats,
-        oc_stats_warn.as_deref(),
-    );
+    let gauge_check = check_gauge_json_roundtrip(ctx, &cfg);
     let hook_check = check_hook_self_test(ctx);
 
-    let checks = vec![
-        cfg_check,
-        agy_check,
-        oc_check,
-        plugin_check,
-        gauge_check,
-        hook_check,
-    ];
+    let checks = vec![cfg_check, agy_check, plugin_check, gauge_check, hook_check];
     let pass_count = checks
         .iter()
         .filter(|c| c.status == DoctorCheckStatus::Pass)
@@ -771,44 +603,13 @@ mod tests {
         dir
     }
 
-    fn write_mock_opencode(dir: &Path, name: &str, body_lines: &[&str]) -> String {
-        #[cfg(windows)]
-        {
-            let path = dir.join(format!("{name}.cmd"));
-            let mut content = String::from("@echo off\r\n");
-            for line in body_lines {
-                content.push_str(line);
-                content.push_str("\r\n");
-            }
-            fs::write(&path, content).unwrap();
-            path.to_string_lossy().to_string()
-        }
-        #[cfg(not(windows))]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = dir.join(format!("{name}.sh"));
-            let mut content = String::from("#!/bin/sh\n");
-            for line in body_lines {
-                content.push_str(line);
-                content.push('\n');
-            }
-            fs::write(&path, content).unwrap();
-            let mut perms = fs::metadata(&path).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&path, perms).unwrap();
-            path.to_string_lossy().to_string()
-        }
-    }
-
     fn setup_valid_fixture_context(root: &Path) -> DoctorContext {
         let data_dir = root.join("data");
         let brain_dir = root.join("brain");
         let plugin_dir = root.join("plugin");
         let ide_ext_dir = root.join("ide_extensions");
-        let bin_dir = root.join("mock_bin");
 
         fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&bin_dir).unwrap();
 
         let logs = brain_dir
             .join("conv-1")
@@ -843,33 +644,11 @@ mod tests {
 
         fs::create_dir_all(ide_ext_dir.join("ecollm.ecollm-statusbar-0.1.0")).unwrap();
 
-        #[cfg(windows)]
-        let oc_bin = write_mock_opencode(
-            &bin_dir,
-            "opencode",
-            &[
-                "if \"%1\"==\"--version\" (echo opencode v2.5.1& exit /b 0)",
-                "echo {\"sessions\":1,\"prompts\":2,\"steps\":3,\"cost\":0.1,\"tokens\":{\"input\":500,\"output\":200,\"reasoning\":50,\"cache\":{\"read\":100,\"write\":0}},\"models\":[]}",
-                "exit /b 0",
-            ],
-        );
-        #[cfg(not(windows))]
-        let oc_bin = write_mock_opencode(
-            &bin_dir,
-            "opencode",
-            &[
-                "if [ \"$1\" = \"--version\" ]; then echo 'opencode v2.5.1'; exit 0; fi",
-                "echo '{\"sessions\":1,\"prompts\":2,\"steps\":3,\"cost\":0.1,\"tokens\":{\"input\":500,\"output\":200,\"reasoning\":50,\"cache\":{\"read\":100,\"write\":0}},\"models\":[]}'",
-                "exit 0",
-            ],
-        );
-
         DoctorContext {
             data_dir,
             brain_dir: Some(brain_dir),
             plugin_dir: Some(plugin_dir),
             ide_extensions_dir: Some(ide_ext_dir),
-            opencode_bin_override: Some(oc_bin),
         }
     }
 
@@ -882,7 +661,7 @@ mod tests {
         assert!(report.ok, "report failed: {report:?}");
         assert_eq!(report.exit_code, 0);
         assert!(report.read_only);
-        assert_eq!(report.checks.len(), 6);
+        assert_eq!(report.checks.len(), 5);
         for check in &report.checks {
             assert_eq!(
                 check.status,
@@ -899,7 +678,6 @@ mod tests {
             "quota_windows.json",
             "transcript_cache.json",
             "metrics.jsonl",
-            "opencode_cooldown.json",
             ".ecollm_state.json",
         ] {
             assert!(
@@ -921,64 +699,6 @@ mod tests {
     }
 
     #[test]
-    fn doctor_e2e_active_429_cooldown_warns_and_exits_zero() {
-        let root = unique_tmp_dir("ecollm_doc_429");
-        let mut ctx = setup_valid_fixture_context(&root);
-
-        // Make OpenCode fail with 429 too to ensure cooldown still warns cleanly without failing
-        #[cfg(windows)]
-        let fail_bin = write_mock_opencode(
-            &root.join("mock_bin"),
-            "opencode_429",
-            &[
-                "if \"%1\"==\"--version\" (echo opencode v2.5.1& exit /b 0)",
-                "echo 429 Free usage limit reached 1>&2",
-                "exit /b 1",
-            ],
-        );
-        #[cfg(not(windows))]
-        let fail_bin = write_mock_opencode(
-            &root.join("mock_bin"),
-            "opencode_429",
-            &[
-                "if [ \"$1\" = \"--version\" ]; then echo 'opencode v2.5.1'; exit 0; fi",
-                "echo '429 Free usage limit reached' >&2",
-                "exit 1",
-            ],
-        );
-        ctx.opencode_bin_override = Some(fail_bin);
-
-        let until = (Utc::now() + Duration::minutes(35)).to_rfc3339();
-        let cooldown_json = serde_json::json!({
-            "active_until": until,
-            "reason": "Free usage limit reached",
-            "model": "opencode/big-pickle",
-            "status_code": 429,
-            "retry_after_ms": 2100000,
-            "recorded_at": Utc::now().to_rfc3339()
-        });
-        fs::write(
-            ctx.data_dir.join("opencode_cooldown.json"),
-            serde_json::to_string_pretty(&cooldown_json).unwrap(),
-        )
-        .unwrap();
-
-        let report = run_doctor_e2e_with_context(&ctx);
-        assert!(report.ok, "active 429 cooldown must not fail: {report:?}");
-        assert_eq!(report.exit_code, 0);
-
-        let oc_check = report
-            .checks
-            .iter()
-            .find(|c| c.name == "opencode_stats_and_health")
-            .unwrap();
-        assert_eq!(oc_check.status, DoctorCheckStatus::Warn);
-        assert!(oc_check.message.contains("429 cooldown"));
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn doctor_e2e_corrupted_json_state_fails() {
         let root = unique_tmp_dir("ecollm_doc_bad_cfg");
         let ctx = setup_valid_fixture_context(&root);
@@ -995,21 +715,8 @@ mod tests {
         assert_eq!(cfg_check.status, DoctorCheckStatus::Fail);
         assert!(cfg_check.message.contains("config.json"));
 
-        // Fix config.json, corrupt opencode_cooldown.json -> still FAIL
+        // Fix config.json, corrupt quota_windows.json -> still FAIL
         fs::write(ctx.data_dir.join("config.json"), b"{}").unwrap();
-        fs::write(ctx.data_dir.join("opencode_cooldown.json"), b"not json").unwrap();
-        let report_cd = run_doctor_e2e_with_context(&ctx);
-        assert_eq!(report_cd.exit_code, 1);
-        let cd_check = report_cd
-            .checks
-            .iter()
-            .find(|c| c.name == "config_data_dir")
-            .unwrap();
-        assert_eq!(cd_check.status, DoctorCheckStatus::Fail);
-        assert!(cd_check.message.contains("opencode_cooldown.json"));
-
-        // Remove cooldown, corrupt quota_windows.json -> still FAIL
-        fs::remove_file(ctx.data_dir.join("opencode_cooldown.json")).unwrap();
         fs::write(ctx.data_dir.join("quota_windows.json"), b"{bad").unwrap();
         let report_qw = run_doctor_e2e_with_context(&ctx);
         assert_eq!(report_qw.exit_code, 1);
@@ -1025,9 +732,9 @@ mod tests {
     }
 
     #[test]
-    fn doctor_e2e_corrupted_transcript_warns_and_missing_opencode_fails() {
+    fn doctor_e2e_corrupted_transcript_warns() {
         let root = unique_tmp_dir("ecollm_doc_edges");
-        let mut ctx = setup_valid_fixture_context(&root);
+        let ctx = setup_valid_fixture_context(&root);
 
         // Append corrupted line to transcript.jsonl -> agy_transcripts warns, exit_code remains 0
         let transcript = ctx
@@ -1052,17 +759,6 @@ mod tests {
         assert_eq!(agy_check.status, DoctorCheckStatus::Warn);
         assert!(agy_check.message.contains("skipped_corrupted_lines=1"));
 
-        // Missing OpenCode while enabled -> FAIL
-        ctx.opencode_bin_override = Some("missing".to_string());
-        let report_missing_oc = run_doctor_e2e_with_context(&ctx);
-        assert_eq!(report_missing_oc.exit_code, 1);
-        let oc_check = report_missing_oc
-            .checks
-            .iter()
-            .find(|c| c.name == "opencode_stats_and_health")
-            .unwrap();
-        assert_eq!(oc_check.status, DoctorCheckStatus::Fail);
-
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1077,21 +773,15 @@ mod tests {
     }
 
     #[test]
-    fn env_overrides_brain_dir_and_opencode_bin() {
+    fn env_overrides_brain_dir() {
         let _guard = ENV_LOCK.lock().unwrap();
         let root = unique_tmp_dir("ecollm_env_overrides");
         let _r1 = EnvRestore("ECOLLM_AGY_BRAIN_DIR", env::var("ECOLLM_AGY_BRAIN_DIR").ok());
-        let _r2 = EnvRestore("ECOLLM_OPENCODE_BIN", env::var("ECOLLM_OPENCODE_BIN").ok());
 
         let brain = root.join("custom_brain");
         fs::create_dir_all(&brain).unwrap();
         env::set_var("ECOLLM_AGY_BRAIN_DIR", &brain);
         assert_eq!(antigravity_brain_dir().as_deref(), Some(brain.as_path()));
-
-        env::set_var("ECOLLM_OPENCODE_BIN", "none");
-        let cfg = Config::default();
-        assert!(opencode::detect_opencode(&cfg).is_none());
-        assert!(!opencode::has_opencode_binary(&cfg));
 
         let _ = fs::remove_dir_all(&root);
     }

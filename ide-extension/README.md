@@ -4,10 +4,10 @@ VS Code / Antigravity IDE status bar extension for the [EcoLLM](https://github.c
 
 ## What it shows
 
-- **Status bar chip**: `$(dashboard) AGY <remaining%> · OC <offload%> · +<saved>` (colored by Antigravity zone: green/amber/red).
-- **Rich hover tooltip**: Antigravity real usage (`transcript.jsonl`) vs quota, OpenCode real usage (`opencode stats --json`) vs optional quota (`0` = Free), combined offload/autonomy, and quick actions.
-- **Quick menu** (`EcoLLM: Gauge Menu`): refresh, switch profile, toggle OpenCode, set AGY/OC daily quotas, open the detailed panel.
-- **Gauge panel**: live dual speedometers (Antigravity + OpenCode) with `--vscode-*` theming.
+- **Status bar chip**: `$(dashboard) AGY <remaining%|tokens> · +<saved>` (colored by Antigravity zone: green/amber/red/tokens).
+- **Rich hover tooltip**: Antigravity real usage (`transcript.jsonl`) vs quota, burn rate, savings, autonomy multiplier, and quick actions.
+- **Quick menu** (`EcoLLM: Gauge Menu`): refresh, switch profile (`aggressive`, `balanced`, `passthrough`), calibrate AGY quota, set AGY daily quota, open the detailed panel.
+- **Gauge panel**: live Antigravity speedometer, savings/autonomy summary, sparkline, filter effectiveness, and calibration controls with `--vscode-*` theming.
 
 ## Requirements
 
