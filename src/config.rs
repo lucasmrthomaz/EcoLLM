@@ -189,8 +189,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_opencode_config_deserializes_cleanly() {
-        let legacy = r#"{"profile":"balanced","opencode_daily_quota_tokens":50000,"oc_window_hours":5,"opencode":{"enabled":true}}"#;
+    fn unknown_legacy_config_keys_deserialize_cleanly() {
+        let legacy = r#"{"profile":"balanced","legacy_unused_quota":50000,"legacy_section":{"enabled":true}}"#;
         let cfg: Config = serde_json::from_str(legacy).expect("deserialize legacy config");
         assert_eq!(cfg.profile, Profile::Balanced);
     }
