@@ -1,6 +1,5 @@
 use crate::config::{config_path, load_config, resolve_data_dir, save_config, Config, Profile};
 use crate::doctor;
-use crate::opencode;
 use std::env;
 use std::fs;
 use std::io;
@@ -48,7 +47,7 @@ pub fn generate_hooks_json(windows: bool) -> String {
   "ecollm-compressor": {{
     "PreToolUse": [
       {{
-        "matcher": "run_command|write_file|edit_file",
+        "matcher": "run_command",
         "hooks": [
           {{
             "type": "command",
@@ -75,7 +74,7 @@ pub fn generate_mcp_config_json(windows: bool) -> String {
     if windows {
         r#"{
   "mcpServers": {
-    "ecollm-opencode": {
+    "ecollm": {
       "command": "cmd",
       "args": [
         "/c",
@@ -90,7 +89,7 @@ pub fn generate_mcp_config_json(windows: bool) -> String {
     } else {
         r#"{
   "mcpServers": {
-    "ecollm-opencode": {
+    "ecollm": {
       "command": "sh",
       "args": [
         "-c",
@@ -396,12 +395,6 @@ pub fn run_init(profile: Option<Profile>, no_path: bool, uninstall: bool) -> i32
         Err(e) => println!("IDE status bar extension: skipped ({e})"),
     }
 
-    let cfg = load_config(&data_dir);
-    if cfg.opencode.enabled && opencode::has_opencode_binary(&cfg) {
-        let _ = opencode::start_service_if_v2(&cfg);
-    }
-
-    println!();
     let doc_code = doctor::run_doctor();
     if doc_code == 0 {
         println!("EcoLLM plugin initialized successfully (includes auto-capture skill).");
@@ -449,7 +442,7 @@ mod tests {
         let mcp_raw = fs::read_to_string(plugin_dir.join("mcp_config.json")).unwrap();
         let mcp_parsed: serde_json::Value =
             serde_json::from_str(&mcp_raw).expect("mcp_config.json must be valid JSON");
-        assert!(mcp_parsed["mcpServers"].get("ecollm-opencode").is_some());
+        assert!(mcp_parsed["mcpServers"].get("ecollm").is_some());
 
         let _ = fs::remove_dir_all(&base);
     }

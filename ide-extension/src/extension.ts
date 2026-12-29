@@ -5,35 +5,8 @@ import * as os from "os";
 import * as path from "path";
 import { buildCockpitWebviewHtml } from "./cockpitHtml";
 
-type OpenCodeModelUsage = {
-  id: string;
-  provider_id: string;
-  steps: number;
-  input_tokens: number;
-  output_tokens: number;
-  reasoning_tokens: number;
-  cache_read_tokens: number;
-  cost: number;
-};
-
-type OpenCodeTodayStats = {
-  available: boolean;
-  sessions: number;
-  prompts: number;
-  steps: number;
-  input_tokens: number;
-  output_tokens: number;
-  reasoning_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  total_active_tokens: number;
-  cost: number;
-  models: OpenCodeModelUsage[];
-};
-
 type WindowMetrics = {
   agy_window_hours: number;
-  oc_window_hours: number;
   agy_window_tokens: number;
   agy_window_cache_read_tokens: number;
   agy_window_steps: number;
@@ -44,16 +17,7 @@ type WindowMetrics = {
 
 type BurnRateMetrics = {
   agy_tokens_per_hour: number;
-  oc_tokens_per_hour: number;
   agy_eta_label: string | null;
-  oc_eta_label: string | null;
-};
-
-type OpenCodeHealthSnapshot = {
-  status: string;
-  in_cooldown: boolean;
-  cooldown_remaining_label: string | null;
-  cooldown_reason: string | null;
 };
 
 type GaugeSnapshot = {
@@ -68,47 +32,28 @@ type GaugeSnapshot = {
   today_without_ecollm_tokens: number;
   today_saved_tokens: number;
   today_terminal_saved_tokens: number;
-  today_opencode_saved_tokens: number;
-  today_opencode_runs: number;
   used_percent: number;
   without_ecollm_percent: number;
   remaining_percent: number;
-  zone: string;
-  opencode_daily_quota_tokens: number;
-  opencode_stats: OpenCodeTodayStats;
-  opencode_used_percent: number | null;
-  opencode_remaining_percent: number | null;
-  opencode_zone: string;
+  zone: "green" | "amber" | "red" | string;
   agy_window_hours?: number;
-  oc_window_hours?: number;
   agy_resets_in_secs?: number | null;
-  oc_resets_in_secs?: number | null;
   agy_resets_in?: string | null;
-  oc_resets_in?: string | null;
-  combined_total_tokens: number;
-  opencode_offload_percent: number;
   autonomy_multiplier: number;
   all_time_saved_tokens: number;
   all_time_raw_tokens: number;
   all_time_saved_percent: number;
   profile: string;
-  opencode_enabled: boolean;
-  opencode_installed: boolean;
-  opencode_version: string | null;
   window?: WindowMetrics;
   burn_rate?: BurnRateMetrics;
-  opencode_health?: OpenCodeHealthSnapshot;
 };
 
 type CockpitPatch = {
   set_profile?: string;
-  set_opencode_enabled?: boolean;
   set_daily_quota_tokens?: number;
-  set_opencode_daily_quota_tokens?: number;
   set_agy_preset?: string;
   calibrate_agy_remaining_pct?: number;
   calibrate_agy_resets_in?: string;
-  reset_cooldown?: boolean;
   reset_windows?: boolean;
 };
 
@@ -326,9 +271,6 @@ async function applyPatch(patch: CockpitPatch): Promise<void> {
   if (patch.set_profile) {
     await execFileText(bin, ["mode", patch.set_profile], 20000);
   }
-  if (typeof patch.set_opencode_enabled === "boolean") {
-    await execFileText(bin, ["opencode", patch.set_opencode_enabled ? "on" : "off"], 20000);
-  }
   if (typeof patch.set_daily_quota_tokens === "number" && patch.set_daily_quota_tokens >= 0) {
     await execFileText(bin, ["gauge", "set", "--agy-quota", String(Math.round(patch.set_daily_quota_tokens))], 20000);
   }
@@ -348,12 +290,6 @@ async function applyPatch(patch: CockpitPatch): Promise<void> {
       calArgs.push("--resets-in", patch.calibrate_agy_resets_in);
     }
     await execFileText(bin, calArgs, 20000);
-  }
-  if (typeof patch.set_opencode_daily_quota_tokens === "number" && patch.set_opencode_daily_quota_tokens >= 0) {
-    await execFileText(bin, ["gauge", "set", "--oc-quota", String(Math.round(patch.set_opencode_daily_quota_tokens))], 20000);
-  }
-  if (patch.reset_cooldown) {
-    await execFileText(bin, ["opencode", "reset-cooldown"], 20000);
   }
   if (patch.reset_windows) {
     await execFileText(bin, ["gauge", "set", "--reset-windows"], 20000);
@@ -395,31 +331,12 @@ function renderStatus(s: GaugeSnapshot): void {
   const tokensMode =
     s.daily_quota_tokens === 0 || s.zone === "tokens" || s.agy_mode === "tokens_reais";
   const rem = Math.round(s.remaining_percent ?? 0);
-  const off = Math.round(s.opencode_offload_percent ?? 0);
   const agyTokens = s.window?.agy_window_tokens ?? s.today_antigravity_used_tokens;
   const agyPart = tokensMode ? `AGY ${fmtTokens(agyTokens)}` : `AGY ${rem}%`;
 
-  const ocEnabled = s.opencode_enabled !== false;
-  const ocInstalled = Boolean(s.opencode_installed);
-  const ocInCooldown = Boolean(ocEnabled && ocInstalled && s.opencode_health?.in_cooldown);
-  const ocAvailable = Boolean(s.opencode_stats?.available);
+  statusItem.text = `$(dashboard) ${agyPart} · +${fmtTokens(s.today_saved_tokens)}`;
 
-  let ocPart: string;
-  if (!ocEnabled) {
-    ocPart = "OC off";
-  } else if (!ocInstalled) {
-    ocPart = "OC n/a";
-  } else if (ocInCooldown) {
-    ocPart = `$(warning) OC 429 (${s.opencode_health?.cooldown_remaining_label ?? "?"})`;
-  } else if (!ocAvailable) {
-    ocPart = "OC --";
-  } else {
-    ocPart = `OC ${off}%`;
-  }
-
-  statusItem.text = `$(dashboard) ${agyPart} · ${ocPart} · +${fmtTokens(s.today_saved_tokens)}`;
-
-  if ((!tokensMode && s.zone === "red") || ocInCooldown) {
+  if (!tokensMode && s.zone === "red") {
     statusTone = "error";
     statusItem.color = undefined;
     statusItem.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
@@ -467,17 +384,6 @@ function buildTooltip(s: GaugeSnapshot | undefined, err: string | undefined): vs
     return md;
   }
 
-  const ocEnabled = s.opencode_enabled !== false;
-  const ocInstalled = Boolean(s.opencode_installed);
-  const ocInCooldown = Boolean(ocEnabled && ocInstalled && s.opencode_health?.in_cooldown);
-  const ocAvailable = Boolean(s.opencode_stats?.available);
-
-  if (ocInCooldown) {
-    md.appendMarkdown(
-      `$(warning) **OpenCode em cooldown 429** (${mdEscape(s.opencode_health?.cooldown_remaining_label ?? "?")} restante) · fallback direto Antigravity ativo\n\n`,
-    );
-  }
-
   const tokensMode =
     s.daily_quota_tokens === 0 || s.zone === "tokens" || s.agy_mode === "tokens_reais";
   const agyTokens = s.window?.agy_window_tokens ?? s.today_antigravity_used_tokens;
@@ -513,31 +419,8 @@ function buildTooltip(s: GaugeSnapshot | undefined, err: string | undefined): vs
     );
   }
   md.appendMarkdown(
-    `- Economizado: **+${fmtTokens(s.today_saved_tokens)}** (terminal ${fmtTokens(s.today_terminal_saved_tokens)} + OpenCode ${fmtTokens(s.today_opencode_saved_tokens)})\n\n`,
+    `- Economizado: **+${fmtTokens(s.today_saved_tokens)}** (terminal ${fmtTokens(s.today_terminal_saved_tokens)}) · Autonomia: **${Number(s.autonomy_multiplier ?? 1).toFixed(2)}x** · Perfil: **${mdEscape(s.profile)}**\n\n`,
   );
-
-  const oc = (s.opencode_stats ?? {}) as Partial<OpenCodeTodayStats>;
-  const ocStatusLabel = !ocEnabled
-    ? "disabled"
-    : !ocInstalled
-      ? "unavailable"
-      : ocInCooldown
-        ? `429 (${s.opencode_health?.cooldown_remaining_label ?? "?"})`
-        : !ocAvailable
-          ? "stats indisponível/inválido"
-          : (s.opencode_health?.status ?? "healthy");
-  md.appendMarkdown(`**OpenCode** ${zoneEmoji(s.opencode_zone)} ${mdEscape(ocStatusLabel)}\n\n`);
-  if (!ocEnabled) {
-    md.appendMarkdown(`- OpenCode desativado\n\n`);
-  } else if (!ocInstalled) {
-    md.appendMarkdown(`- OpenCode não encontrado\n\n`);
-  } else if (!ocAvailable) {
-    md.appendMarkdown(`- stats indisponível/inválido\n\n`);
-  } else {
-    md.appendMarkdown(
-      `- Ativos: **${fmtTokens(oc.total_active_tokens ?? 0)}** · Input ${fmtTokens(oc.input_tokens ?? 0)} · Output ${fmtTokens(oc.output_tokens ?? 0)} · Cost $${Number(oc.cost ?? 0).toFixed(4)}\n\n`,
-    );
-  }
 
   md.appendMarkdown("---\n\n");
   md.appendMarkdown(
@@ -553,18 +436,6 @@ async function showMenu(): Promise<void> {
     { label: "$(refresh) Refresh", description: "Atualizar telemetria agora", action: "refresh" },
     { label: "$(symbol-enum) Switch Profile", description: `Atual: ${s?.profile ?? "?"}`, action: "profile" },
     {
-      label: "$(plug) Toggle OpenCode",
-      description: s ? (s.opencode_enabled ? "ON -> OFF" : "OFF -> ON") : "Alternar ON/OFF",
-      action: "toggle-oc",
-    },
-    {
-      label: "$(debug-restart) Reset OpenCode 429 Cooldown",
-      description: s?.opencode_health?.in_cooldown
-        ? `Ativo (${s.opencode_health.cooldown_remaining_label ?? "?"})`
-        : "Sem cooldown ativo",
-      action: "reset-cooldown",
-    },
-    {
       label: "$(sync) Calibrar cota AGY (View Usage)",
       description: "Sincronizar % restante e timer com a IDE",
       action: "calibrate-agy",
@@ -575,13 +446,8 @@ async function showMenu(): Promise<void> {
       action: "set-agy",
     },
     {
-      label: "$(cloud) Set OC daily quota",
-      description: s ? (s.opencode_daily_quota_tokens === 0 ? "Free (0)" : `${s.opencode_daily_quota_tokens} tokens`) : undefined,
-      action: "set-oc",
-    },
-    {
-      label: "$(history) Reiniciar janelas (5h)",
-      description: "Recomeça as janelas rolling AGY e OC",
+      label: "$(history) Reiniciar janela (5h)",
+      description: "Recomeça a janela rolling AGY",
       action: "reset-windows",
     },
   ];
@@ -595,19 +461,13 @@ async function showMenu(): Promise<void> {
         await pollOnce();
         return;
       case "profile": {
-        const p = await vscode.window.showQuickPick(["balanced", "aggressive", "passthrough"], {
+        const p = await vscode.window.showQuickPick(["aggressive", "balanced", "passthrough"], {
           placeHolder: "Select EcoLLM profile",
         });
         if (!p) return;
         await applyPatch({ set_profile: p });
         return;
       }
-      case "toggle-oc":
-        await applyPatch({ set_opencode_enabled: !(s?.opencode_enabled ?? true) });
-        return;
-      case "reset-cooldown":
-        await applyPatch({ reset_cooldown: true });
-        return;
       case "calibrate-agy": {
         const remInput = await vscode.window.showInputBox({
           prompt: "Porcentagem restante (5h limit) exibida em View Usage da IDE (ex.: 82)",
@@ -638,16 +498,6 @@ async function showMenu(): Promise<void> {
         });
         if (!input) return;
         await applyPatch({ set_daily_quota_tokens: Number(input) });
-        return;
-      }
-      case "set-oc": {
-        const input = await vscode.window.showInputBox({
-          prompt: "OpenCode daily quota (tokens). Use 0 for Free / no fixed cap.",
-          value: String(s?.opencode_daily_quota_tokens ?? 0),
-          validateInput: (v) => (/^\d+$/.test(v) ? undefined : "Enter a non-negative integer (0 = Free)"),
-        });
-        if (!input) return;
-        await applyPatch({ set_opencode_daily_quota_tokens: Number(input) });
         return;
       }
       case "reset-windows":

@@ -63,9 +63,7 @@ pub struct StatsSummary {
     pub today_saved_tokens: usize,
     pub today_raw_tokens: usize,
     pub today_compressed_tokens: usize,
-    pub today_opencode_saved_tokens: usize,
     pub today_terminal_saved_tokens: usize,
-    pub today_opencode_runs: usize,
     pub by_category: BTreeMap<String, CategoryStats>,
 }
 
@@ -135,12 +133,7 @@ pub fn compute_stats(entries: &[MetricEntry], conversation_filter: Option<&str>)
             summary.today_saved_tokens += e.saved_tokens;
             summary.today_raw_tokens += e.raw_tokens;
             summary.today_compressed_tokens += e.compressed_tokens;
-            if e.category == "opencode" {
-                summary.today_opencode_saved_tokens += e.saved_tokens;
-                summary.today_opencode_runs += 1;
-            } else {
-                summary.today_terminal_saved_tokens += e.saved_tokens;
-            }
+            summary.today_terminal_saved_tokens += e.saved_tokens;
         }
 
         let cat = summary.by_category.entry(e.category.clone()).or_default();

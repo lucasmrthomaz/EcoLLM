@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "ecollm-opencode": {
+    "ecollm": {
       "command": "cmd",
       "args": [
         "/c",

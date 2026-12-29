@@ -1,29 +1,3 @@
-export type OpenCodeModelUsage = {
-  id: string;
-  provider_id: string;
-  steps: number;
-  input_tokens: number;
-  output_tokens: number;
-  reasoning_tokens: number;
-  cache_read_tokens: number;
-  cost: number;
-};
-
-export type OpenCodeTodayStats = {
-  available: boolean;
-  sessions: number;
-  prompts: number;
-  steps: number;
-  input_tokens: number;
-  output_tokens: number;
-  reasoning_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-  total_active_tokens: number;
-  cost: number;
-  models: OpenCodeModelUsage[];
-};
-
 export type AgyModelUsage = {
   id: string;
   steps: number;
@@ -34,9 +8,7 @@ export type AgyModelUsage = {
 
 export type WindowMetrics = {
   agy_window_hours: number;
-  oc_window_hours: number;
   agy_window_start: string | null;
-  oc_window_start: string | null;
   agy_window_tokens: number;
   agy_window_input_tokens: number;
   agy_window_output_tokens: number;
@@ -45,18 +17,14 @@ export type WindowMetrics = {
   agy_window_conversations: number;
   agy_exact_telemetry: boolean;
   agy_models: AgyModelUsage[];
-  oc_window_tokens: number;
   agy_skipped_corrupted_lines?: number;
 };
 
 export type BurnRateMetrics = {
   elapsed_minutes: number;
   agy_tokens_per_hour: number;
-  oc_tokens_per_hour: number;
   agy_eta_minutes: number | null;
-  oc_eta_minutes: number | null;
   agy_eta_label: string | null;
-  oc_eta_label: string | null;
 };
 
 export type SparklineBucket = {
@@ -86,16 +54,6 @@ export type RecentCommandMetric = {
   cache_id: string | null;
 };
 
-export type OpenCodeHealthSnapshot = {
-  status: "healthy" | "cooldown" | "disabled" | "unavailable" | string;
-  in_cooldown: boolean;
-  cooldown_remaining_secs: number | null;
-  cooldown_remaining_label: string | null;
-  cooldown_reason: string | null;
-  cooldown_model: string | null;
-  cooldown_until: string | null;
-};
-
 export type GaugeSnapshot = {
   daily_quota_tokens: number;
   agy_quota_calibrated?: boolean;
@@ -108,51 +66,31 @@ export type GaugeSnapshot = {
   today_without_ecollm_tokens: number;
   today_saved_tokens: number;
   today_terminal_saved_tokens: number;
-  today_opencode_saved_tokens: number;
-  today_opencode_runs: number;
   used_percent: number;
   without_ecollm_percent: number;
   remaining_percent: number;
   zone: "green" | "amber" | "red" | string;
-  opencode_daily_quota_tokens: number;
-  opencode_stats: OpenCodeTodayStats;
-  opencode_used_percent: number | null;
-  opencode_remaining_percent: number | null;
-  opencode_zone: string;
   agy_window_hours?: number;
-  oc_window_hours?: number;
   agy_resets_in_secs?: number | null;
-  oc_resets_in_secs?: number | null;
   agy_resets_in?: string | null;
-  oc_resets_in?: string | null;
-  combined_total_tokens: number;
-  opencode_offload_percent: number;
   autonomy_multiplier: number;
   all_time_saved_tokens: number;
   all_time_raw_tokens: number;
   all_time_saved_percent: number;
   profile: string;
-  opencode_enabled: boolean;
-  opencode_installed: boolean;
-  opencode_version: string | null;
   window?: WindowMetrics;
   burn_rate?: BurnRateMetrics;
   sparkline?: SparklineBucket[];
   filter_effectiveness?: FilterEffectiveness[];
   recent_commands?: RecentCommandMetric[];
-  opencode_health?: OpenCodeHealthSnapshot;
 };
 
 export type CockpitPatch = {
   set_profile?: string;
-  set_opencode_enabled?: boolean;
   set_daily_quota_tokens?: number;
-  set_opencode_daily_quota_tokens?: number;
   set_agy_preset?: "tokens" | "free" | "pro" | "ultra";
   calibrate_agy_remaining_pct?: number;
   calibrate_agy_resets_in?: string;
-  set_direct_edit_max_lines?: number;
-  reset_cooldown?: boolean;
   reset_windows?: boolean;
 };
 
@@ -231,20 +169,11 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
         <span id="zonePill" class="pill">--</span>
         <span id="profilePill" class="pill subtle">perfil: --</span>
         <span id="telemetryPill" class="pill subtle">--</span>
-        <span id="healthPill" class="pill subtle">OC: --</span>
       </div>
       <div class="row">
         <button id="refreshBtn" class="icon-btn" type="button" title="Atualizar">↻</button>
         ${isChip ? `<button id="closeBtn" class="icon-btn" type="button" aria-label="Fechar">×</button>` : ""}
       </div>
-    </div>
-
-    <div id="cooldownBanner" class="banner" hidden>
-      <div class="banner-text">
-        <strong>OpenCode em cooldown 429</strong>
-        <span id="cooldownDetail">--</span>
-      </div>
-      <button id="bannerResetCdBtn" type="button">Limpar cooldown</button>
     </div>
 
     <div class="tabs" role="tablist">
@@ -294,56 +223,29 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
         <section class="gauge-card">
           <div class="gauge-head">
             <div>
-              <div class="gauge-title">OpenCode</div>
-              <div id="ocSub" class="gauge-sub">opencode stats --json</div>
+              <div class="gauge-title">Economia &amp; Autonomia</div>
+              <div class="gauge-sub">impacto do EcoLLM no Antigravity</div>
             </div>
-            <span id="ocZonePill" class="pill">--</span>
+            <span id="autonomy" class="pill mono">--x</span>
           </div>
-          <svg class="gauge" viewBox="0 0 220 130" aria-label="Speedometer OpenCode">
-            <path d="M 20 110 A 90 90 0 0 1 200 110" fill="none" stroke="rgba(127,127,127,.2)" stroke-width="14" stroke-linecap="round"/>
-            <path id="ocArc" d="M 20 110 A 90 90 0 0 1 200 110" fill="none" stroke="#14b8a6" stroke-width="14" stroke-linecap="round" stroke-dasharray="0 999"/>
-            <g id="ocNeedle" style="transform-origin:110px 110px; transform:rotate(-90deg); transition:transform .7s cubic-bezier(.22,1,.36,1)">
-              <line x1="110" y1="110" x2="110" y2="30" stroke="var(--text)" stroke-width="2.5" stroke-linecap="round"/>
-              <circle cx="110" cy="110" r="5" fill="var(--text)"/><circle cx="110" cy="110" r="2.4" fill="var(--surface)"/>
-            </g>
-            <g fill="var(--muted)" font-size="7" text-anchor="middle" font-family="system-ui,sans-serif">
-              <text x="20" y="125">0%</text><text x="110" y="18">50%</text><text x="200" y="125">100%</text>
-            </g>
-          </svg>
-          <div class="gauge-center">
-            <div id="ocRemain" class="gauge-big">--</div>
-            <div id="ocCap" class="gauge-cap">quota restante</div>
+          <div class="gauge-center" style="margin-top: 12px; margin-bottom: 12px;">
+            <div id="allTimeSaved" class="gauge-big">--</div>
+            <div class="gauge-cap">economizados no total</div>
           </div>
           <div class="breakdown">
-            <div><span class="k">Input</span><span id="ocInput" class="v mono">--</span></div>
-            <div><span class="k">Output</span><span id="ocOutput" class="v mono">--</span></div>
-            <div><span class="k">Reasoning</span><span id="ocReasoning" class="v mono">--</span></div>
-            <div><span class="k">Cache read</span><span id="ocCache" class="v mono">--</span></div>
-            <div><span class="k">Steps</span><span id="ocSteps" class="v mono">--</span></div>
-            <div><span class="k">Cost</span><span id="ocCost" class="v mono">--</span></div>
+            <div><span class="k">Salvo hoje</span><span id="savToday" class="v mono">--</span></div>
+            <div><span class="k">Sem EcoLLM</span><span id="withoutEcollm" class="v mono">--</span></div>
+            <div><span class="k">Compressão</span><span id="allTimePct" class="v mono">--%</span></div>
+            <div><span class="k">Input AGY</span><span id="agyInput" class="v mono">--</span></div>
+            <div><span class="k">Output AGY</span><span id="agyOutput" class="v mono">--</span></div>
+            <div><span class="k">Raw total</span><span id="allTimeRaw" class="v mono">--</span></div>
           </div>
           <div class="models">
-            <div class="models-title">Modelos ativos</div>
-            <div id="ocModels" class="models-list"><span class="muted">--</span></div>
+            <div class="models-title">Modelos Antigravity ativos</div>
+            <div id="agyModels" class="models-list"><span class="muted">--</span></div>
           </div>
         </section>
       </div>
-
-      <section class="offload">
-        <div class="offload-head">
-          <span>Offload &amp; Autonomia</span>
-          <span id="autonomy" class="mono">--x</span>
-        </div>
-        <div class="bar" role="img" aria-label="Distribuição de tokens">
-          <div id="barAgy" class="bar-seg agy" style="width:100%"></div>
-          <div id="barOc" class="bar-seg oc" style="width:0%"></div>
-        </div>
-        <div class="offload-legend">
-          <span><span class="dot agy-dot"></span> Antigravity <b id="agyShare" class="mono">--%</b></span>
-          <span><span class="dot oc-dot"></span> OpenCode <b id="ocShare" class="mono">--%</b></span>
-          <span id="combinedTotal" class="muted mono">-- tok</span>
-        </div>
-      </section>
 
       <section class="spark-card">
         <div class="offload-head">
@@ -394,36 +296,26 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
       <section class="settings">
         <label class="field">Perfil
           <select id="profileSelect">
-            <option value="balanced">balanced · compressão + delega &gt;15 linhas</option>
-            <option value="aggressive">aggressive · compressão máx. + delega tudo</option>
-            <option value="passthrough">passthrough · sem compressão e sem bloqueio</option>
-          </select>
-        </label>
-        <label class="field">OpenCode
-          <select id="ocSelect">
-            <option value="true">ON</option>
-            <option value="false">OFF</option>
+            <option value="aggressive">aggressive · compressão máxima (padrão)</option>
+            <option value="balanced">balanced · compressão equilibrada</option>
+            <option value="passthrough">passthrough · sem compressão</option>
           </select>
         </label>
         <label class="field">Quota AGY (0 = só tokens)
           <input id="quotaAgy" type="number" min="0" step="50000" />
         </label>
-        <label class="field">Quota OC (0 = Free)
-          <input id="quotaOc" type="number" min="0" step="1000" />
-        </label>
         <div class="field actions">
           <span>Ações</span>
           <div class="row wrap">
             <button id="applyBtn" class="primary" type="button">Aplicar</button>
-            <button id="resetCdBtn" type="button">Reset Cooldown</button>
-            <button id="resetWinBtn" type="button">Reset Janelas 5h</button>
+            <button id="resetWinBtn" type="button">Reset Janela 5h</button>
           </div>
         </div>
       </section>
     </div>
 
     <div id="status" class="status"></div>
-    <div class="footnote">EcoLLM v2 · Telemetria local real (PLANNER_RESPONSE + opencode stats --json).</div>
+    <div class="footnote">EcoLLM · Telemetria local real Antigravity (PLANNER_RESPONSE + compressão de terminal).</div>
   `;
 
   root.innerHTML = isChip
@@ -437,7 +329,7 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
               <circle cx="12" cy="12" r="1.6" fill="currentColor"/>
             </g>
           </svg>
-          <span id="chipLabel" class="chip-label">AGY --% · OC -- · +-- salvos</span>
+          <span id="chipLabel" class="chip-label">AGY --% · +-- salvos</span>
           <span class="chip-caret" aria-hidden="true">▾</span>
         </button>
         <div id="popover" class="popover" role="dialog" aria-label="EcoLLM Cockpit" hidden>${panelInner}</div>
@@ -455,20 +347,14 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
   const closeBtn = byId<HTMLButtonElement>("closeBtn");
   const refreshBtn = byId<HTMLButtonElement>("refreshBtn")!;
   const statusEl = byId("status")!;
-  const cooldownBanner = byId("cooldownBanner")!;
-  const cooldownDetail = byId("cooldownDetail")!;
-  const bannerResetCdBtn = byId<HTMLButtonElement>("bannerResetCdBtn")!;
 
   const profileSelect = byId<HTMLSelectElement>("profileSelect")!;
-  const ocSelect = byId<HTMLSelectElement>("ocSelect")!;
   const quotaAgy = byId<HTMLInputElement>("quotaAgy")!;
-  const quotaOc = byId<HTMLInputElement>("quotaOc")!;
   const calRemaining = byId<HTMLInputElement>("calRemaining")!;
   const calResetsIn = byId<HTMLInputElement>("calResetsIn")!;
   const calibrateBtn = byId<HTMLButtonElement>("calibrateBtn")!;
   const presetBtns = Array.from(root.querySelectorAll<HTMLButtonElement>(".preset-btn"));
   const applyBtn = byId<HTMLButtonElement>("applyBtn")!;
-  const resetCdBtn = byId<HTMLButtonElement>("resetCdBtn")!;
   const resetWinBtn = byId<HTMLButtonElement>("resetWinBtn")!;
 
   // Tab switching
@@ -517,18 +403,6 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
     const agyTokensMode =
       s.daily_quota_tokens === 0 || s.zone === "tokens" || s.agy_mode === "tokens_reais";
     const agyColor = zoneColor(agyTokensMode ? "tokens" : s.zone);
-    const health = s.opencode_health;
-    const oc = (s.opencode_stats ?? {}) as Partial<OpenCodeTodayStats>;
-    const ocEnabled = s.opencode_enabled !== false;
-    const ocInstalled = Boolean(s.opencode_installed);
-    const ocInCooldown = Boolean(ocEnabled && ocInstalled && health?.in_cooldown);
-    const ocAvailable = Boolean(oc.available);
-
-    const ocColor = !ocEnabled || !ocInstalled
-      ? zoneColor("tokens")
-      : ocInCooldown
-        ? "#ef4444"
-        : zoneColor(s.opencode_zone ?? "free");
 
     // Chip header
     if (chip && chipArc && chipNeedle && chipLabel) {
@@ -538,19 +412,10 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
         : (s.used_percent ?? 0);
       setArc(chipArc, chipPct, 10, agyColor);
       setNeedle(chipNeedle, chipPct);
-      const ocTag = !ocEnabled
-        ? "OC off"
-        : !ocInstalled
-          ? "OC n/a"
-          : ocInCooldown
-            ? `OC 429 (${health?.cooldown_remaining_label ?? "?"})`
-            : !ocAvailable
-              ? "OC --"
-              : `OC ${Math.round(s.opencode_offload_percent ?? 0)}%`;
       const agyChipTxt = agyTokensMode
         ? `AGY ${fmtTokens(s.window?.agy_window_tokens ?? s.today_antigravity_used_tokens)}`
         : `AGY ${Math.round(s.remaining_percent ?? 0)}%`;
-      chipLabel.textContent = `${agyChipTxt} · ${ocTag} · +${fmtTokens(s.today_saved_tokens)}`;
+      chipLabel.textContent = `${agyChipTxt} · +${fmtTokens(s.today_saved_tokens)}`;
     }
 
     // Header pills
@@ -562,40 +427,13 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
     const tokTag = s.window?.agy_exact_telemetry ? "tokens: exatos" : "tokens: est.";
 
     setText("zonePill", agyTokensMode ? "Tokens Reais" : (s.zone ?? "--"));
-    setText("profilePill", `perfil: ${s.profile ?? "balanced"}`);
+    setText("profilePill", `perfil: ${s.profile ?? "aggressive"}`);
     const quotaTag = agyTokensMode
       ? "modo: Tokens Reais"
       : s.agy_quota_calibrated
         ? "cota: calibrada"
         : "cota: estimada";
     setText("telemetryPill", `${tokTag} · ${quotaTag}`);
-
-    // Strict 5-level OpenCode precedence
-    let healthText: string;
-    let ocZoneText: string;
-    if (!ocEnabled) {
-      healthText = "OC: disabled";
-      ocZoneText = "off";
-      cooldownBanner.hidden = true;
-    } else if (!ocInstalled) {
-      healthText = "OC: unavailable";
-      ocZoneText = "ausente";
-      cooldownBanner.hidden = true;
-    } else if (ocInCooldown) {
-      healthText = `OC: 429 (${health?.cooldown_remaining_label ?? "?"})`;
-      ocZoneText = "429";
-      cooldownBanner.hidden = false;
-      cooldownDetail.textContent = ` · volta em ${health?.cooldown_remaining_label ?? "?"} (${health?.cooldown_reason ?? "limite atingido"})`;
-    } else if (!ocAvailable) {
-      healthText = `OC: ${health?.status && health.status !== "healthy" ? health.status : "unavailable"}`;
-      ocZoneText = s.opencode_zone || "--";
-      cooldownBanner.hidden = true;
-    } else {
-      healthText = `OC: ${health?.status || "healthy"}`;
-      ocZoneText = s.opencode_zone || "free";
-      cooldownBanner.hidden = true;
-    }
-    setText("healthPill", healthText);
 
     // Antigravity gauge
     setText("agyZonePill", agyTokensMode ? "Tokens Reais" : (s.zone ?? "--"));
@@ -651,78 +489,29 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
       `${s.window?.agy_window_steps ?? 0} / ${s.window?.agy_window_conversations ?? s.antigravity_conversations_today ?? 0}`,
     );
 
-    // OpenCode gauge (strict 5-level precedence)
-    setText("ocZonePill", ocZoneText);
-    const ocTotalActive = oc.total_active_tokens ?? 0;
-    let ocPct = 0;
-    if (!ocEnabled) {
-      setText("ocSub", "OpenCode desativado");
-      setText("ocRemain", "--");
-      setText("ocCap", "desativado");
-    } else if (!ocInstalled) {
-      setText("ocSub", "OpenCode não encontrado");
-      setText("ocRemain", "--");
-      setText("ocCap", "indisponível");
-    } else if (ocInCooldown && !ocAvailable) {
-      setText("ocSub", "stats indisponível/inválido");
-      setText("ocRemain", "--");
-      setText("ocCap", "cooldown 429");
-    } else if (!ocAvailable) {
-      setText("ocSub", "stats indisponível/inválido");
-      setText("ocRemain", "--");
-      setText("ocCap", "indisponível");
-    } else {
-      setText(
-        "ocSub",
-        s.oc_resets_in
-          ? `janela ${s.oc_window_hours ?? 5}h · renova em ${s.oc_resets_in}`
-          : "opencode stats --json",
-      );
-      ocPct = s.opencode_used_percent ?? (ocTotalActive > 0 ? 35 : 0);
-      setText(
-        "ocRemain",
-        s.opencode_remaining_percent != null
-          ? fmtPct(s.opencode_remaining_percent, 0)
-          : fmtTokens(ocTotalActive),
-      );
-      setText(
-        "ocCap",
-        s.opencode_daily_quota_tokens > 0 ? "quota restante" : "ativos hoje (Free)",
-      );
-    }
+    // Economia & Autonomia card
+    setText("autonomy", `${Number(s.autonomy_multiplier ?? 1).toFixed(2)}x`);
+    setText("allTimeSaved", `+${fmtTokens(s.all_time_saved_tokens)}`);
+    setText("savToday", `+${fmtTokens(s.today_saved_tokens)}`);
+    setText("withoutEcollm", fmtTokens(s.today_without_ecollm_tokens));
+    setText("allTimePct", fmtPct(s.all_time_saved_percent, 1));
+    setText("agyInput", fmtTokens(s.window?.agy_window_input_tokens ?? 0));
+    setText("agyOutput", fmtTokens(s.window?.agy_window_output_tokens ?? 0));
+    setText("allTimeRaw", fmtTokens(s.all_time_raw_tokens));
 
-    setArc(root.querySelector<SVGPathElement>("#ocArc")!, ocPct, 90, ocColor);
-    setNeedle(root.querySelector<SVGGElement>("#ocNeedle")!, ocPct);
-    setText("ocInput", ocAvailable ? fmtTokens(oc.input_tokens) : "--");
-    setText("ocOutput", ocAvailable ? fmtTokens(oc.output_tokens) : "--");
-    setText("ocReasoning", ocAvailable ? fmtTokens(oc.reasoning_tokens) : "--");
-    setText("ocCache", ocAvailable ? fmtTokens(oc.cache_read_tokens) : "--");
-    setText("ocSteps", ocAvailable ? String(oc.steps ?? 0) : "--");
-    setText("ocCost", ocAvailable ? `$${Number(oc.cost ?? 0).toFixed(4)}` : "--");
-
-    const modelsEl = byId("ocModels")!;
-    if (ocAvailable && Array.isArray(oc.models) && oc.models.length > 0) {
-      modelsEl.innerHTML = oc.models
+    const modelsEl = byId("agyModels")!;
+    const agyModels = s.window?.agy_models ?? [];
+    if (agyModels.length > 0) {
+      modelsEl.innerHTML = agyModels
         .slice(0, 3)
         .map((m) => {
-          const name = escapeHtml([m.provider_id, m.id].filter(Boolean).join("/") || "modelo");
-          const active = (m.input_tokens || 0) + (m.output_tokens || 0) + (m.reasoning_tokens || 0);
-          return `<div class="model-row"><span class="model-name">${name}</span><span class="mono">${fmtTokens(active)}</span></div>`;
+          const active = (m.input_tokens || 0) + (m.output_tokens || 0);
+          return `<div class="model-row"><span class="model-name">${escapeHtml(m.id || "modelo")}</span><span class="mono">${fmtTokens(active)}</span></div>`;
         })
         .join("");
     } else {
-      modelsEl.innerHTML = `<span class="muted">Nenhum modelo hoje</span>`;
+      modelsEl.innerHTML = `<span class="muted">Nenhum modelo na janela</span>`;
     }
-
-    // Offload bar
-    setText("autonomy", `${Number(s.autonomy_multiplier ?? 1).toFixed(2)}x`);
-    const ocShare = Math.max(0, Math.min(100, s.opencode_offload_percent ?? 0));
-    const agyShare = 100 - ocShare;
-    (byId("barAgy") as HTMLElement).style.width = `${agyShare.toFixed(1)}%`;
-    (byId("barOc") as HTMLElement).style.width = `${ocShare.toFixed(1)}%`;
-    setText("agyShare", fmtPct(agyShare, 1));
-    setText("ocShare", fmtPct(ocShare, 1));
-    setText("combinedTotal", `${fmtTokens(s.combined_total_tokens)} tok`);
 
     // Sparkline
     const sparkEl = byId("sparkline")!;
@@ -783,11 +572,13 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
     }
 
     // Sync controls inputs (only when not actively focused)
-    if (document.activeElement !== profileSelect) profileSelect.value = s.profile ?? "balanced";
-    if (document.activeElement !== ocSelect) ocSelect.value = String(Boolean(s.opencode_enabled));
-    if (document.activeElement !== quotaAgy) quotaAgy.value = String(s.daily_quota_tokens ?? 0);
-    if (document.activeElement !== quotaOc) quotaOc.value = String(s.opencode_daily_quota_tokens ?? 0);
+    if (document.activeElement !== profileSelect) profileSelect.value = s.profile ?? "aggressive";
+    if (document.activeElement !== quotaAgy) quotaAgy.value = String(eOrDefault(s.daily_quota_tokens));
   };
+
+  function eOrDefault(n: number | undefined): number {
+    return n ?? 0;
+  }
 
   const runAction = async (label: string, fn: () => Promise<GaugeSnapshot | void>) => {
     setStatus(label);
@@ -806,9 +597,7 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
     const parsedAgy = rawAgy === "" ? 0 : Math.max(0, Number(rawAgy) || 0);
     const patch: CockpitPatch = {
       set_profile: profileSelect.value,
-      set_opencode_enabled: ocSelect.value === "true",
       set_daily_quota_tokens: parsedAgy,
-      set_opencode_daily_quota_tokens: Math.max(0, Number(quotaOc.value) || 0),
     };
     void runAction("Salvando...", () => transport.onApply(patch));
   });
@@ -842,12 +631,8 @@ export function mountCockpit(root: HTMLElement, transport: CockpitTransport): Co
       );
     });
   }
-  const handleResetCd = () =>
-    void runAction("Limpando cooldown...", () => transport.onApply({ reset_cooldown: true }));
-  resetCdBtn.addEventListener("click", handleResetCd);
-  bannerResetCdBtn.addEventListener("click", handleResetCd);
   resetWinBtn.addEventListener("click", () =>
-    void runAction("Reiniciando janelas 5h...", () => transport.onApply({ reset_windows: true })),
+    void runAction("Reiniciando janela 5h...", () => transport.onApply({ reset_windows: true })),
   );
 
   return { render, setStatus };

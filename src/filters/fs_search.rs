@@ -9,7 +9,11 @@ pub fn filter_fs_search(command: &str, input: &str, profile: Profile) -> String 
     }
 
     let lower = command.trim().to_ascii_lowercase();
-    if lower.starts_with("rg ") || lower.starts_with("grep ") || lower.starts_with("select-string") {
+    if lower.starts_with("rg ")
+        || lower.starts_with("grep ")
+        || lower.starts_with("select-string")
+        || lower.starts_with("sls ")
+    {
         return filter_grep_output(input, profile);
     }
 

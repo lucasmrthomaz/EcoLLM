@@ -34,7 +34,6 @@ mod tests {
     use super::*;
     use crate::config::{Config, Profile};
     use crate::metrics::window::save_quota_windows;
-    use crate::opencode::OpenCodeTodayStats;
     use chrono::{Duration, Utc};
     use std::env;
     use std::fs;
@@ -152,7 +151,7 @@ mod tests {
     fn burn_rate_and_sparkline_calculations() {
         let now = Utc::now();
         let start = (now - Duration::hours(2)).to_rfc3339();
-        let br = compute_burn_rate(100_000, 500_000, 50_000, 200_000, &Some(start), 5, now);
+        let br = compute_burn_rate(100_000, 500_000, &Some(start), 5, now);
         assert!((br.agy_tokens_per_hour - 50_000.0).abs() < 2_000.0);
         assert!(br.agy_eta_minutes.unwrap() >= 470 && br.agy_eta_minutes.unwrap() <= 490);
         assert!(br.agy_eta_label.is_some());
@@ -184,8 +183,8 @@ mod tests {
             MetricEntry {
                 timestamp: today,
                 conversation_id: Some("c1".to_string()),
-                category: "opencode".to_string(),
-                command_preview: "delegate".to_string(),
+                category: "test".to_string(),
+                command_preview: "cargo test".to_string(),
                 raw_bytes: 1000,
                 compressed_bytes: 100,
                 raw_tokens: 500,
@@ -200,88 +199,33 @@ mod tests {
         assert_eq!(summary.today_raw_tokens, 1500);
         assert_eq!(summary.today_compressed_tokens, 300);
         assert_eq!(summary.today_saved_tokens, 1200);
-        assert_eq!(summary.today_terminal_saved_tokens, 800);
-        assert_eq!(summary.today_opencode_saved_tokens, 400);
-        assert_eq!(summary.today_opencode_runs, 1);
+        assert_eq!(summary.today_terminal_saved_tokens, 1200);
 
         let cfg = Config {
             profile: Profile::Balanced,
             daily_quota_tokens: 1000,
-            opencode_daily_quota_tokens: 0,
             ..Default::default()
         };
-        let oc_stats = OpenCodeTodayStats {
-            available: true,
-            sessions: 1,
-            prompts: 2,
-            steps: 3,
-            input_tokens: 100,
-            output_tokens: 50,
-            reasoning_tokens: 20,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            total_active_tokens: 170,
-            cost: 0.01,
-            models: vec![],
-        };
 
-        let green = build_gauge_snapshot_with_sources(
-            &cfg,
-            &summary,
-            true,
-            Some("2.5.1".to_string()),
-            &oc_stats,
-            0,
-            0,
-        );
+        let green = build_gauge_snapshot_with_sources(&cfg, &summary, 0, 0);
         assert_eq!(green.zone, "green");
         assert_eq!(green.today_antigravity_used_tokens, 300);
         assert_eq!(green.today_without_ecollm_tokens, 1500);
         assert_eq!(green.antigravity_conversations_today, 0);
         assert!(green.autonomy_multiplier > 4.9 && green.autonomy_multiplier < 5.1);
-        assert_eq!(green.opencode_zone, "free");
-        assert!(green.opencode_used_percent.is_none());
-        assert_eq!(green.combined_total_tokens, 470);
-        assert!(green.opencode_offload_percent > 36.0 && green.opencode_offload_percent < 37.0);
         assert_eq!(green.profile, "balanced");
-        assert!(green.opencode_installed);
-        assert_eq!(green.opencode_version.as_deref(), Some("2.5.1"));
 
         let mut amber_summary = summary.clone();
         amber_summary.today_compressed_tokens = 700;
         amber_summary.today_raw_tokens = 1000;
-        let amber = build_gauge_snapshot_with_sources(
-            &cfg,
-            &amber_summary,
-            false,
-            None,
-            &OpenCodeTodayStats::default(),
-            0,
-            0,
-        );
+        let amber = build_gauge_snapshot_with_sources(&cfg, &amber_summary, 0, 0);
         assert_eq!(amber.zone, "amber");
 
         let mut red_summary = summary.clone();
         red_summary.today_compressed_tokens = 900;
         red_summary.today_raw_tokens = 1000;
-        let red = build_gauge_snapshot_with_sources(
-            &cfg,
-            &red_summary,
-            false,
-            None,
-            &OpenCodeTodayStats::default(),
-            0,
-            0,
-        );
+        let red = build_gauge_snapshot_with_sources(&cfg, &red_summary, 0, 0);
         assert_eq!(red.zone, "red");
-
-        let mut capped_cfg = cfg.clone();
-        capped_cfg.opencode_daily_quota_tokens = 200;
-        let capped =
-            build_gauge_snapshot_with_sources(&capped_cfg, &summary, true, None, &oc_stats, 0, 0);
-        assert_eq!(capped.opencode_zone, "red");
-        assert!((capped.opencode_used_percent.unwrap() - 85.0).abs() < 0.1);
-        assert!((capped.opencode_remaining_percent.unwrap() - 15.0).abs() < 0.1);
     }
 
     #[test]
@@ -289,34 +233,29 @@ mod tests {
         let tmp = env::temp_dir().join(format!("ecollm_windows_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
 
-        let (agy, oc) = update_and_get_window_resets(&tmp, 0, 0, 5, 5);
+        let agy = update_and_get_window_resets(&tmp, 0, 5);
         assert!(agy.is_none());
-        assert!(oc.is_none());
         assert!(!quota_windows_path(&tmp).exists());
 
-        let (agy, oc) = update_and_get_window_resets(&tmp, 100, 50, 5, 5);
+        let agy = update_and_get_window_resets(&tmp, 100, 5);
         let agy = agy.expect("agy window");
-        let oc = oc.expect("oc window");
         assert!(agy > 4 * 3600 && agy <= 5 * 3600, "agy={agy}");
-        assert!(oc > 4 * 3600 && oc <= 5 * 3600, "oc={oc}");
         assert!(quota_windows_path(&tmp).exists());
 
-        let (agy_again, _) = update_and_get_window_resets(&tmp, 0, 0, 5, 5);
+        let agy_again = update_and_get_window_resets(&tmp, 0, 5);
         assert!(agy_again.is_some());
 
         let expired = (Utc::now() - Duration::hours(6)).to_rfc3339();
         save_quota_windows(
             &tmp,
             &QuotaWindows {
-                agy_window_start: Some(expired.clone()),
-                oc_window_start: Some(expired),
+                agy_window_start: Some(expired),
                 agy_window_pinned: false,
             },
         )
         .unwrap();
-        let (agy_reset, oc_reset) = update_and_get_window_resets(&tmp, 10, 10, 5, 5);
+        let agy_reset = update_and_get_window_resets(&tmp, 10, 5);
         assert!(agy_reset.expect("agy reset") > 4 * 3600);
-        assert!(oc_reset.expect("oc reset") > 4 * 3600);
 
         assert_eq!(format_duration_hm(4 * 3600 + 12 * 60), "4h 12m");
         assert_eq!(format_duration_hm(45 * 60), "45m");
@@ -340,8 +279,7 @@ mod tests {
 
         let _anchor = pin_agy_window_resets_in(&tmp, 4 * 3600 + 7 * 60, 5).unwrap();
         let earlier_ev = Utc::now() - Duration::hours(3);
-        let (agy_rem, _, _, _) =
-            update_and_get_window_resets_detailed(&tmp, 1000, 0, 5, 5, Some(earlier_ev), None);
+        let (agy_rem, _) = update_and_get_window_resets_detailed(&tmp, 1000, 5, Some(earlier_ev));
         let rem = agy_rem.expect("pinned agy remaining");
         // Must remain close to 4h 7m, NOT snapped back to 2h remaining by earlier_ev
         assert!(rem > 4 * 3600 && rem <= 4 * 3600 + 7 * 60 + 5, "rem={rem}");
@@ -352,15 +290,7 @@ mod tests {
         assert_eq!(apply_agy_preset(&mut cfg, "tokens").unwrap(), 0);
         assert!(!cfg.agy_quota_calibrated);
 
-        let snap = build_gauge_snapshot_with_sources(
-            &cfg,
-            &StatsSummary::default(),
-            true,
-            None,
-            &OpenCodeTodayStats::default(),
-            1,
-            900_000,
-        );
+        let snap = build_gauge_snapshot_with_sources(&cfg, &StatsSummary::default(), 1, 900_000);
         assert_eq!(snap.zone, "tokens");
         assert_eq!(snap.remaining_percent, 100.0);
 
@@ -373,41 +303,20 @@ mod tests {
         assert_eq!(cfg.daily_quota_tokens, 0);
         assert!(!cfg.agy_quota_calibrated);
 
-        let snap = build_gauge_snapshot_with_sources(
-            &cfg,
-            &StatsSummary::default(),
-            false,
-            None,
-            &OpenCodeTodayStats::default(),
-            2,
-            150_000,
-        );
+        let snap = build_gauge_snapshot_with_sources(&cfg, &StatsSummary::default(), 2, 150_000);
         assert_eq!(snap.zone, "tokens");
         assert_eq!(snap.agy_mode, "tokens_reais");
         assert_eq!(snap.used_percent, 0.0);
         assert_eq!(snap.remaining_percent, 100.0);
         assert_eq!(snap.without_ecollm_percent, 0.0);
-        assert!(snap
-            .warnings
-            .iter()
-            .any(|w| w.contains("binary was not found")));
+        assert!(snap.warnings.is_empty());
         assert!(snap.errors.is_empty());
 
         let mut cal_cfg = cfg.clone();
         cal_cfg.daily_quota_tokens = 1_000_000;
         cal_cfg.agy_quota_calibrated = true;
-        let cal_snap = build_gauge_snapshot_with_sources(
-            &cal_cfg,
-            &StatsSummary::default(),
-            true,
-            Some("2.5.1".to_string()),
-            &OpenCodeTodayStats {
-                available: true,
-                ..Default::default()
-            },
-            1,
-            180_000,
-        );
+        let cal_snap =
+            build_gauge_snapshot_with_sources(&cal_cfg, &StatsSummary::default(), 1, 180_000);
         assert_eq!(cal_snap.agy_mode, "calibrated");
         assert!(cal_snap.warnings.is_empty());
     }
@@ -462,13 +371,6 @@ mod tests {
         let snap_ro = build_gauge_snapshot_readonly(
             &cfg,
             &StatsSummary::default(),
-            true,
-            None,
-            &OpenCodeTodayStats {
-                available: true,
-                ..Default::default()
-            },
-            None,
             Some(&brain),
             &data_dir,
         );

@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.0-alpha.1 (2026-12-28)
+
+Focused Antigravity Token Saver release — discontinues OpenCode integration for now to concentrate 100% on aggressive Antigravity token savings.
+
+### Highlights
+
+- **OpenCode Discontinued (`docs/ADR-0006-discontinue-opencode.md`)**:
+  - Removed `src/opencode/`, `src/handoff.rs`, `ecollm delegate`, `ecollm opencode`, `opencode_*` MCP tools, and `write_file`/`edit_file` delegation guardrails.
+  - Simplified the MCP server (`ecollm`) to `ecollm_gauge` / `ecollm_gauge_data`.
+  - Legacy `config.json` files with old OpenCode keys continue to deserialize cleanly (`#[serde(default)]`).
+- **Aggressive Profile by Default (`Profile::Aggressive`)**:
+  - `aggressive` is now the default compression profile for new configs.
+  - Expanded terminal compression filters for PowerShell (`sls` / `Select-String`, `Get-ChildItem`) and build/package tools (`cargo doc`, `npm audit`, `pnpm audit`, `mvn`, `gradle`), stripping extra build progress chatter in `aggressive` mode while always preserving errors, failing tests, and stacktraces.
+- **Antigravity-Only Cockpit UI & IDE Status Bar**:
+  - Removed the second OpenCode speedometer, offload bar, and OC quota/cooldown controls from `ui/` and `ide-extension/`.
+
 ## v0.1.0-alpha.1 (2026-12-10)
 
 First executable alpha release of **EcoLLM** — Token Saver CLI, Antigravity Plugin, and OpenCode Overlay.

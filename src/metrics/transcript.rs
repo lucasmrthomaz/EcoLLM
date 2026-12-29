@@ -85,42 +85,40 @@ fn save_cache(data_dir: &Path, cache: &TranscriptCache) {
     }
 }
 
-pub(crate) fn antigravity_brain_dir() -> Option<PathBuf> {
+/// Returns all existing Antigravity brain directories across App 2.0, IDE, and CLI.
+/// When `ECOLLM_AGY_BRAIN_DIR` is set, returns only that directory (useful for tests/CI).
+pub(crate) fn antigravity_brain_dirs() -> Vec<PathBuf> {
     if let Ok(dir) = std::env::var("ECOLLM_AGY_BRAIN_DIR") {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
+            return vec![PathBuf::from(trimmed)];
         }
     }
+
     #[cfg(windows)]
-    {
-        if let Ok(up) = std::env::var("USERPROFILE") {
-            let trimmed = up.trim();
-            if !trimmed.is_empty() {
-                return Some(
-                    PathBuf::from(trimmed)
-                        .join(".gemini")
-                        .join("antigravity")
-                        .join("brain"),
-                );
-            }
-        }
-    }
+    let home = std::env::var("USERPROFILE").ok().map(PathBuf::from);
     #[cfg(not(windows))]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                return Some(
-                    PathBuf::from(trimmed)
-                        .join(".gemini")
-                        .join("antigravity")
-                        .join("brain"),
-                );
-            }
-        }
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
+
+    let Some(base) = home else {
+        return Vec::new();
+    };
+    let gemini = base.join(".gemini");
+    let candidates = [
+        gemini.join("antigravity").join("brain"),
+        gemini.join("antigravity-ide").join("brain"),
+        gemini.join("antigravity-cli").join("brain"),
+    ];
+    let existing: Vec<PathBuf> = candidates.into_iter().filter(|p| p.is_dir()).collect();
+    if existing.is_empty() {
+        vec![gemini.join("antigravity").join("brain")]
+    } else {
+        existing
     }
-    None
+}
+
+pub(crate) fn antigravity_brain_dir() -> Option<PathBuf> {
+    antigravity_brain_dirs().into_iter().next()
 }
 
 fn parse_line_event(line: &str) -> Option<TranscriptEvent> {
@@ -297,8 +295,15 @@ pub fn scan_brain_dir_window_since_with_options(
     let mut summary = TranscriptWindowSummary::default();
     let mut model_map: BTreeMap<String, AgyModelUsage> = BTreeMap::new();
 
+    let brain_scope = brain_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("brain");
+
     for entry in entries.flatten() {
         let conv_id = entry.file_name().to_string_lossy().to_string();
+        let cache_key = format!("{brain_scope}/{conv_id}");
         let transcript = entry
             .path()
             .join(".system_generated")
@@ -317,7 +322,7 @@ pub fn scan_brain_dir_window_since_with_options(
             }
         }
 
-        let cached = cache.conversations.entry(conv_id).or_default();
+        let cached = cache.conversations.entry(cache_key).or_default();
         if update_cached_conversation(&transcript, cached, meta.len(), retention_cutoff) {
             cache_dirty = true;
         }
@@ -414,17 +419,89 @@ pub fn scan_antigravity_transcripts_window_since(
     )
 }
 
+pub fn scan_brain_dirs_window_since_with_options(
+    brain_dirs: &[PathBuf],
+    data_dir: &Path,
+    window_hours: u64,
+    window_start_override: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    read_only: bool,
+) -> TranscriptWindowSummary {
+    if brain_dirs.is_empty() {
+        return TranscriptWindowSummary::default();
+    }
+    if brain_dirs.len() == 1 {
+        return scan_brain_dir_window_since_with_options(
+            &brain_dirs[0],
+            data_dir,
+            window_hours,
+            window_start_override,
+            now,
+            read_only,
+        );
+    }
+
+    let mut merged = TranscriptWindowSummary::default();
+    let mut model_map: BTreeMap<String, AgyModelUsage> = BTreeMap::new();
+
+    for dir in brain_dirs {
+        let part = scan_brain_dir_window_since_with_options(
+            dir,
+            data_dir,
+            window_hours,
+            window_start_override,
+            now,
+            read_only,
+        );
+        merged.today_conversations += part.today_conversations;
+        merged.today_active_tokens += part.today_active_tokens;
+        merged.window_conversations += part.window_conversations;
+        merged.window_active_tokens += part.window_active_tokens;
+        merged.window_input_tokens += part.window_input_tokens;
+        merged.window_output_tokens += part.window_output_tokens;
+        merged.window_cache_read_tokens += part.window_cache_read_tokens;
+        merged.window_steps += part.window_steps;
+        merged.exact_telemetry |= part.exact_telemetry;
+        merged.window_events.extend(part.window_events);
+        merged.skipped_corrupted_lines += part.skipped_corrupted_lines;
+        if let Some(ts) = part.window_first_event {
+            match merged.window_first_event {
+                None => merged.window_first_event = Some(ts),
+                Some(prev) if ts < prev => merged.window_first_event = Some(ts),
+                _ => {}
+            }
+        }
+        for m in part.window_models {
+            let entry = model_map
+                .entry(m.id.clone())
+                .or_insert_with(|| AgyModelUsage {
+                    id: m.id,
+                    ..Default::default()
+                });
+            entry.steps += m.steps;
+            entry.input_tokens += m.input_tokens;
+            entry.output_tokens += m.output_tokens;
+            entry.cache_read_tokens += m.cache_read_tokens;
+        }
+    }
+
+    let mut models: Vec<AgyModelUsage> = model_map.into_values().collect();
+    models.sort_by(|a, b| {
+        (b.input_tokens + b.output_tokens).cmp(&(a.input_tokens + a.output_tokens))
+    });
+    merged.window_models = models;
+    merged
+}
+
 pub fn scan_antigravity_transcripts_window_since_with_options(
     data_dir: &Path,
     window_hours: u64,
     window_start_override: Option<DateTime<Utc>>,
     read_only: bool,
 ) -> TranscriptWindowSummary {
-    let Some(base) = antigravity_brain_dir() else {
-        return TranscriptWindowSummary::default();
-    };
-    scan_brain_dir_window_since_with_options(
-        &base,
+    let dirs = antigravity_brain_dirs();
+    scan_brain_dirs_window_since_with_options(
+        &dirs,
         data_dir,
         window_hours,
         window_start_override,
@@ -439,4 +516,51 @@ pub fn scan_antigravity_transcripts_today() -> (usize, usize) {
     let data_dir = crate::config::resolve_data_dir();
     let s = scan_antigravity_transcripts_window(&data_dir, 5);
     (s.today_conversations, s.today_active_tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_brain_scanner_merges_dirs_without_cache_collision() {
+        let tmp = std::env::temp_dir().join(format!("ecollm_multibrain_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let data_dir = tmp.join("data");
+        let b1 = tmp.join("antigravity").join("brain");
+        let b2 = tmp.join("antigravity-ide").join("brain");
+        let l1 = b1.join("same-conv-id").join(".system_generated").join("logs");
+        let l2 = b2.join("same-conv-id").join(".system_generated").join("logs");
+        fs::create_dir_all(&l1).unwrap();
+        fs::create_dir_all(&l2).unwrap();
+
+        let now = Utc::now();
+        let ts = now.to_rfc3339();
+        let line1 = format!(
+            r#"{{"created_at":"{ts}","model":"gemini-3","input_tokens":100,"output_tokens":50,"cache_read_tokens":10}}"#
+        );
+        let line2 = format!(
+            r#"{{"created_at":"{ts}","model":"gemini-3","input_tokens":200,"output_tokens":80,"cache_read_tokens":20}}"#
+        );
+        fs::write(l1.join("transcript.jsonl"), format!("{line1}\n")).unwrap();
+        fs::write(l2.join("transcript.jsonl"), format!("{line2}\n")).unwrap();
+
+        let summary = scan_brain_dirs_window_since_with_options(
+            &[b1, b2],
+            &data_dir,
+            5,
+            None,
+            now + Duration::seconds(5),
+            false,
+        );
+        assert_eq!(summary.window_conversations, 2);
+        assert_eq!(summary.window_steps, 2);
+        assert_eq!(summary.window_input_tokens, 300);
+        assert_eq!(summary.window_output_tokens, 130);
+        assert_eq!(summary.window_active_tokens, 430);
+        assert_eq!(summary.window_models.len(), 1);
+        assert_eq!(summary.window_models[0].steps, 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

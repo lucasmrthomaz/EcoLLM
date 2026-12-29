@@ -24,10 +24,17 @@ pub fn filter_build(input: &str, exit_code: i32, profile: Profile) -> String {
             || t.starts_with("Fetch ")
             || t.starts_with("Using cached ")
             || t.starts_with("Requirement already satisfied:")
-            || t.starts_with("added ") && t.contains("packages in")
+            || (t.starts_with("added ") && t.contains("packages in"))
             || t.starts_with("up to date")
             || t.starts_with("Lockfile is up to date")
-            || (exit_code == 0 && t.starts_with("Compiling "));
+            || (exit_code == 0
+                && (t.starts_with("Compiling ")
+                    || (profile == Profile::Aggressive
+                        && (t.starts_with("Checking ")
+                            || t.starts_with("Documenting ")
+                            || t.starts_with("Fresh ")
+                            || t.starts_with("Locking ")
+                            || t.starts_with("Updating crates.io index")))));
 
         if is_progress {
             skipped_progress += 1;

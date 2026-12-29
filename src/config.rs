@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
-    #[default]
     Balanced,
+    #[default]
     Aggressive,
     Passthrough,
 }
@@ -27,109 +27,38 @@ impl fmt::Display for Profile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct OpenCodeConfig {
-    pub enabled: bool,
-    pub binary_path: Option<String>,
-    pub server_url: Option<String>,
-    pub model: Option<String>,
-    pub model_fast: Option<String>,
-    pub model_deep: Option<String>,
-    pub fallback_models: Vec<String>,
-    pub agent: Option<String>,
-    pub auto_approve: bool,
-    pub continue_session: bool,
-    pub archived: bool,
-    pub enforce_delegation: bool,
-    pub direct_edit_limit: usize,
-    pub direct_edit_max_lines: usize,
-    pub max_summary_chars: usize,
-    pub handoff_max_entries: usize,
-    pub inject_handoff_context: bool,
-}
-
-impl Default for OpenCodeConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            binary_path: None,
-            server_url: None,
-            model: None,
-            model_fast: None,
-            model_deep: None,
-            fallback_models: Vec::new(),
-            agent: None,
-            auto_approve: true,
-            continue_session: true,
-            archived: false,
-            enforce_delegation: true,
-            direct_edit_limit: 0,
-            direct_edit_max_lines: 15,
-            max_summary_chars: 12_000,
-            handoff_max_entries: 8,
-            inject_handoff_context: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Config {
     pub profile: Profile,
     pub context_budget_tokens: usize,
     pub savings_notice_step_tokens: usize,
     pub daily_quota_tokens: usize,
     pub agy_quota_calibrated: bool,
-    pub opencode_daily_quota_tokens: usize,
     pub agy_window_hours: u64,
-    pub oc_window_hours: u64,
     pub max_cache_files: usize,
     pub max_cache_bytes: u64,
     pub bypass_commands: Vec<String>,
-    pub opencode: OpenCodeConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            profile: Profile::Balanced,
+            profile: Profile::Aggressive,
             context_budget_tokens: 128_000,
             savings_notice_step_tokens: 2_000,
             daily_quota_tokens: 0,
             agy_quota_calibrated: false,
-            opencode_daily_quota_tokens: 0,
             agy_window_hours: 5,
-            oc_window_hours: 5,
             max_cache_files: 100,
             max_cache_bytes: 20_971_520,
             bypass_commands: Vec::new(),
-            opencode: OpenCodeConfig::default(),
         }
     }
 }
 
 impl Config {
-    /// Applies a profile end-to-end across both terminal compression and
-    /// OpenCode delegation enforcement so every profile has an immediate,
-    /// verifiable behavioral effect.
+    /// Applies a compression profile to the active configuration.
     pub fn apply_profile(&mut self, profile: Profile) {
         self.profile = profile;
-        match profile {
-            Profile::Passthrough => {
-                self.opencode.enforce_delegation = false;
-            }
-            Profile::Balanced => {
-                self.opencode.enforce_delegation = true;
-                self.opencode.direct_edit_limit = 0;
-                self.opencode.direct_edit_max_lines = 15;
-                self.opencode.max_summary_chars = 12_000;
-            }
-            Profile::Aggressive => {
-                self.opencode.enforce_delegation = true;
-                self.opencode.direct_edit_limit = 0;
-                self.opencode.direct_edit_max_lines = 0;
-                self.opencode.max_summary_chars = 6_000;
-            }
-        }
     }
 }
 
@@ -249,16 +178,21 @@ mod tests {
     #[test]
     fn default_config_values() {
         let cfg = Config::default();
-        assert_eq!(cfg.profile, Profile::Balanced);
+        assert_eq!(cfg.profile, Profile::Aggressive);
         assert_eq!(cfg.context_budget_tokens, 128_000);
         assert_eq!(cfg.savings_notice_step_tokens, 2_000);
         assert_eq!(cfg.daily_quota_tokens, 0);
         assert!(!cfg.agy_quota_calibrated);
-        assert_eq!(cfg.opencode_daily_quota_tokens, 0);
         assert_eq!(cfg.agy_window_hours, 5);
-        assert_eq!(cfg.oc_window_hours, 5);
         assert_eq!(cfg.max_cache_files, 100);
         assert_eq!(cfg.max_cache_bytes, 20_971_520);
+    }
+
+    #[test]
+    fn legacy_opencode_config_deserializes_cleanly() {
+        let legacy = r#"{"profile":"balanced","opencode_daily_quota_tokens":50000,"oc_window_hours":5,"opencode":{"enabled":true}}"#;
+        let cfg: Config = serde_json::from_str(legacy).expect("deserialize legacy config");
+        assert_eq!(cfg.profile, Profile::Balanced);
     }
 
     #[test]
